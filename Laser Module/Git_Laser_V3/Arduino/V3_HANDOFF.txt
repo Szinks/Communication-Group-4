@@ -1,0 +1,768 @@
+================================================================================
+AFTER OPTIMIZATION
+HANDOFF DOCUMENT
+UNO R4 WiFi  <->  PYNQ   SYMMETRIC UART LINK  (96-message sweep)
+Scope: ARDUINO SIDE ONLY
+Folder: Laser_V3 / Arduino
+Reference source: V3_Arduino.txt                 (no comments)
+Commented twin:   V3_ArduinoCode_Commented.txt   (same code, fully commented)
+Peer source:      ../PYNQ/V3_PYNQ.txt
+Rationale:        ../V3_OPTIMIZATION_NOTES.txt
+================================================================================
+
+--------------------------------------------------------------------------------
+0. OBJECTIVE
+--------------------------------------------------------------------------------
+The Arduino runs a round-trip verification + latency test against a PYNQ board,
+over a single hardware UART used in both directions.
+
+It walks a fixed sequence of 96 distinct messages. For each one it:
+  1. BUILDS the message and the reply it expects, both from the same index, so
+     the two cannot drift apart.
+  2. SENDS the message on D1 with no terminator byte.
+  3. LISTENS on D0 for the PYNQ to echo back the payload alone.
+  4. COMPARES the echo byte-for-byte with what it expected.
+  5. MEASURES the round-trip time in microseconds.
+  6. LOGS that measurement to on-chip data flash so it survives power-off.
+  7. REPORTS the result on the 12x8 LED matrix and the onboard "L" LED.
+
+96 is exactly the number of LEDs on the matrix, so one full sweep fills the
+panel once and the finished pattern is a direct map of which messages
+round-tripped correctly.
+
+V3 is an OPTIMIZATION of V2. It adds no feature, removes no feature, and sends
+exactly the same bytes. What changed is how much time the sketch wastes, and
+where the round trip is measured from.
+
+Two source files are provided and they are the SAME SKETCH:
+    V3_Arduino.txt                 - zero comments, for building
+    V3_ArduinoCode_Commented.txt   - every block explained
+Verified identical after stripping comments and blank lines.
+
+
+--------------------------------------------------------------------------------
+1. SETUP CONFIGURATION
+--------------------------------------------------------------------------------
+
+  BOARD            Arduino UNO R4 WiFi (Renesas RA4M1)
+  LOGIC LEVEL      3.3 V on all GPIO. NOT 5 V tolerant on input.
+
+  PINS
+    D1    OUTPUT  Serial1 TX   -> PYNQ AR0 (UART0 RX)
+    D0    INPUT   Serial1 RX   <- PYNQ AR1 (UART0 TX)
+    D13   OUTPUT  LED_BUILTIN, the "L" status LED (active HIGH)
+    --    OUTPUT  12x8 LED matrix   -> per-message success map (96 LEDs)
+    USB-C  --     Serial debug to a PC, and the log console
+
+    Do NOT pinMode() D0 or D1. Serial1.begin() takes ownership of both and
+    muxes them to the UART peripheral. In V1 the receive pin had to be D2
+    because reception was a software decoder; in V2/V3 the receiver IS the
+    UART, so D0 is correct and D2 is free.
+
+  WIRING
+    Arduino D1  ----------->  PYNQ AR0
+    Arduino D0  <-----------  PYNQ AR1
+    Arduino GND <---------->  PYNQ GND          MANDATORY
+
+    No level shifter: both sides are 3.3 V. A 10 kOhm pull-down on the PYNQ's
+    AR0 is recommended so that pin is defined when the Arduino is unplugged.
+    Nothing is needed on D0 - the UART idles HIGH and an undriven input simply
+    never frames a byte.
+
+  POWER (standalone)
+    The sketch runs from flash with no host. There is no "while (!Serial)".
+    Use ONE of: USB-C from a charger/power bank, regulated 5 V into 5V, or
+    6-24 V into VIN. Do not feed 5 V into VIN. Do not connect two supplies.
+
+  BAUD / TIMING CONFIGURATION AS CODED
+    Serial  (USB debug) .......... DEBUG_BAUD  = 115200 baud
+    Serial1 (D1 out / D0 in) ..... LINK_BAUD   = 9600 baud, 8N1
+                                   (fixed by the PYNQ bitstream, both directions)
+    PYNQ gap threshold (used) .... GAP_MS        = 60 ms
+    Post-TX silence, timeout path  TX_GAP_MS     = 100 ms (= GAP_MS + 40)
+    RX gap that ends a reply ..... RX_GAP_MS     = 8 ms    (fallback path only)
+    Reply start timeout .......... RX_TIMEOUT_MS = 200 ms
+    Target cadence per message ... CYCLE_MS      = 500 ms
+    L LED on-time per blink ...... L_BLINK_MS    = 120 ms  (non-blocking)
+    Mismatch blink throttle ...... MISMATCH_BLINK_EVERY = 4 cycles
+    Log header sync interval ..... LOG_SYNC_EVERY = 16 records
+
+  MESSAGE CONSTANTS
+    NUM_MESSAGES = 96            TS_PREFIX   = "17487653"  (8 digits)
+    TS_TAIL_BASE = 34567         PAYLOAD_LEN = 8
+    PAYLOAD_ALPHABET = "ABCDEF0123456789"   (16 symbols)
+
+  LOG CONSTANTS
+    LOG_ENABLED = true           LOG_CAPACITY = 200 records
+    LOG_REC_SIZE = 7 bytes       LOG_BASE     = 8
+    LOG_MAGIC = 0x5A17           LOG_SYNC_EVERY = 16
+
+  WHAT CHANGED FROM V2
+    V2 was correct but spent most of each cycle blocking or waiting.
+
+      1. NON-BLOCKING L LED. blinkL() was digitalWrite(HIGH); delay(120);
+         digitalWrite(LOW). That 120 ms was ~60% of the per-cycle work and pure
+         dead time on the link. It is now blinkLStart() + serviceL(), driven by
+         a millis() deadline and serviced from every waiting loop. The LED is
+         lit for exactly L_BLINK_MS, as before.
+      2. LENGTH-AWARE RX EXIT. receiveMessage() takes a wantLen and returns the
+         instant that many bytes are in, instead of always burning RX_GAP_MS of
+         silence to decide the reply ended. The gap path remains as the
+         fallback for a short or garbled reply.
+      3. ROUND-TRIP ANCHOR MOVED TO TX START. The PYNQ now echoes at the 2nd
+         comma, so the reply can arrive BEFORE we finish transmitting. V2
+         measured from the end of transmission, which underflows. See 3.10.
+      4. RX_TIMEOUT_MS 1000 -> 200 ms. A healthy reply now lands in well under
+         40 ms. A dead cycle costs 200 ms instead of a second, and - usefully -
+         spent then stays below CYCLE_MS even on a timeout, so the TX_GAP_MS
+         branch is no longer reached in practice.
+      5. LOG HEADER NO LONGER WRITTEN EVERY CYCLE. head+count are synced every
+         LOG_SYNC_EVERY records, and on dump/clear/wrap. Same records, same
+         CSV, far less wear on the two hottest flash cells.
+      6. ONE BUFFERED DEBUG LINE. Eight Serial.print() calls became one
+         snprintf + println, so a slow USB host cannot stall the cycle
+         part-way through a line.
+      7. buildMessages() BUILDS THE LINE IN ONE snprintf. V2's separate ts[16]
+         buffer and its snprintf are gone, and the expected reply is copied
+         rather than re-formatted.
+      8. QUIET HOLD IS NOW holdQuiet(), which services the L LED and the USB
+         console while the line is idle - time that was being wasted anyway.
+
+    Constants deliberately NOT changed: CYCLE_MS (500 ms), GAP_MS (60),
+    TX_GAP_MS (GAP_MS + 40), RX_GAP_MS (8), NUM_MESSAGES (96), PAYLOAD_LEN (8),
+    L_BLINK_MS (120), MISMATCH_BLINK_EVERY (4), and the whole message format.
+
+
+--------------------------------------------------------------------------------
+2. ARDUINO OUTPUTS
+--------------------------------------------------------------------------------
+
+2.1  OUTPUT: D1  -  Serial1 TX  (the data the Arduino sends out)
+  Peripheral  Hardware UART (Serial1), 9600 baud, 8N1, normal polarity.
+  Framing     IDLE GAP. No terminator byte is appended. The sketch prints,
+              flush()es, then holds the line quiet.
+  Format      "timestamp,payload,Xcoord,Ycoord"
+
+  Field widths
+    Timestamp   13 chars. TS_PREFIX "17487653" plus %05u of (34567 + i). The
+                tail never exceeds 34662, so it never widens past 5 digits.
+    Payload     8 chars from PAYLOAD_ALPHABET. payload[0] and payload[1] encode
+                (i/16, i%16); the rest are a deterministic filler.
+                The (i/16, i%16) pair is UNIQUE for every i < 256, so all 96
+                payloads are distinct. That is load-bearing: it is what makes a
+                stale or duplicated echo DETECTABLE rather than silently
+                acceptable.
+    Xcoord      3 chars. 100 + i*7, so 100 .. 765. Always 3 digits.
+    Ycoord      1-4 chars. 900 - i*11, so 900 .. -145. GOES NEGATIVE from i = 82
+                (900 - 902 = -2). Harmless: the PYNQ discards everything after
+                the 2nd comma.
+
+  Total length  28 to 31 characters -> about 29-32 ms on the wire.
+  Example       1748765334567,ABCDEF01,100,900
+
+  WHAT THE PEER DOES WITH IT IN V3: it echoes the payload the moment it reads
+  the 2nd comma, which is at roughly character 23 of 31. The remaining
+  characters are still sent and still received by the peer - they are simply
+  not needed for the reply.
+
+2.2  OUTPUT: D13  -  LED_BUILTIN "L"  (status to the operator)
+  Active HIGH. Meanings:
+    reply MATCHED            one 120 ms blink, simultaneous with the matrix LED
+    reply received but WRONG one 120 ms blink every MISMATCH_BLINK_EVERY cycles
+    no reply (timeout)       nothing
+
+  V3 makes this non-blocking. blinkLStart() sets the pin HIGH and records
+  lOffAtMs = millis() + L_BLINK_MS; serviceL() clears it once that deadline
+  passes. serviceL() is called from the top of loop(), from inside
+  receiveMessage()'s wait, and from holdQuiet(), so the 120 ms is honoured
+  accurately without the CPU sitting in a delay().
+
+  The deadline test is  (long)(millis() - lOffAtMs) >= 0  - unsigned subtraction
+  cast to signed - which is the standard rollover-safe form and stays correct
+  when millis() wraps at ~49.7 days.
+
+2.3  OUTPUT: the 12x8 LED matrix  (the per-message success map)
+  96 LEDs, exactly NUM_MESSAGES. Driven through the Arduino_LED_Matrix library
+  from a frame[8][12] byte buffer.
+
+  Fill order: top-left, left-to-right, top row downward.
+      matrixSet(i) -> row = i / MATRIX_COLS, col = i % MATRIX_COLS
+
+  Only a MATCHED reply lights an LED, so the finished panel is a map of which
+  messages round-tripped correctly. After message 96 the matrix is cleared and
+  the sequence restarts.
+
+  matrixSet() silently IGNORES an index >= 96. That is deliberate bounds
+  safety, but it also means raising NUM_MESSAGES above 96 gives no matrix
+  feedback for the extra messages (see 7.4).
+
+2.4  OUTPUT: USB  -  Serial debug and the delay log
+  One line per cycle at 115200, written as a single buffered println():
+
+    i=0 tx=[1748765334567,ABCDEF01,100,900] rx=[ABCDEF01] exp=[ABCDEF01] n=8 matched=1 delay_us=32180
+
+  Fields: i (index 0..95), tx (sent), rx (received, always null-terminated so a
+  timeout prints rx=[]), exp (expected - the payload alone), n (characters
+  received; 0 = timeout or overflow), matched (1 only if length AND content
+  match), delay_us (round trip from TX START; 0 on a timeout).
+
+  THE DELAY LOG
+    The R4 has no filesystem and no SD slot, so a real .txt cannot be written
+    standalone. Instead each measurement is appended to a circular log in the
+    8 KB on-chip data flash via the EEPROM wrapper, which survives power-off.
+
+    Record = 2-byte index + 4-byte delay_us + 1-byte matched = 7 bytes.
+    Footprint = LOG_BASE + LOG_CAPACITY * LOG_REC_SIZE = 8 + 1400 = 1408 bytes.
+    200 records is about 2.1 full sweeps, i.e. about 1.8 minutes of running.
+
+    Console: 'd' dumps the whole log as CSV oldest-first, 'c' clears it.
+    CSV header: record,msg_index,delay_us,delay_ms,matched
+
+    V3 CHANGE: V2 rewrote the head and count fields on EVERY cycle, and those
+    two cells therefore wore out first. V3 writes the record every cycle but
+    syncs the header only every LOG_SYNC_EVERY = 16 records, plus on dump,
+    clear and sequence wrap. The cost is that up to 15 recent records can be
+    invisible after an unexpected power loss - the records are written, only
+    the pointers lag. 'd' syncs first, so a deliberate dump is always complete.
+
+    Set LOG_ENABLED = false to disable logging entirely.
+
+
+--------------------------------------------------------------------------------
+3. THE CODE
+--------------------------------------------------------------------------------
+
+3.1  BIG PICTURE
+  setup() starts both serial ports, the matrix and the log, and returns. There
+  is no host wait.
+
+  loop() runs exactly one message per pass, in nine steps:
+
+     serviceL + serviceConsole
+     STEP 0   build message i and its expected reply
+              drain stale RX
+     STEP 1   txStartUs = micros(); print; flush; txEndUs = micros()
+     STEP 2   receiveMessage(..., wantLen = PAYLOAD_LEN)
+     STEP 3   verify (length AND content) and measure from txStartUs
+     STEP 4   append to the delay log
+     STEP 5   indicators: matrix + blinkLStart()
+     STEP 6   one buffered debug line
+     STEP 7   holdQuiet() until the cadence is met
+     STEP 8   advance; on wrap clear the matrix, sync the log, announce
+
+3.2  CONFIGURATION CONSTANTS
+  Listed in section 1. The ones that interact:
+
+    GAP_MS = 60       The PEER's gap threshold, not ours. Used here only to
+                      derive TX_GAP_MS, so the two cannot drift apart.
+    TX_GAP_MS = 100   (= GAP_MS + 40) Used ONLY in the else branch of STEP 7.
+                      With RX_TIMEOUT_MS at 200 ms that branch is effectively
+                      unreachable; it remains as a safety net.
+    RX_GAP_MS = 8     Our own gap threshold for the PEER's reply. In V3 this is
+                      the FALLBACK path - a well-formed 8-byte reply exits on
+                      length instead and never waits for it.
+    RX_TIMEOUT_MS=200 How long to wait for the reply to START.
+    CYCLE_MS = 500     Cadence, measured TX-end to TX-start. Deliberately
+                      unchanged: the headroom V3 frees is spent as silence.
+
+3.3  GLOBAL STATE
+    msgIndex        position in the 96-message sweep
+    tickCount       message cycles; drives only the 1-in-4 mismatch blink
+    lOn, lOffAtMs   the L LED's non-blocking deadline
+    logHead/Count   the log's head and fill level, mirrored in flash
+    logSinceSync    records written since the last header sync
+    frame[8][12]    the matrix frame buffer
+
+3.4  FUNCTIONS: blinkLStart() / serviceL()
+  See 2.2. The important discipline is that serviceL() must be called from
+  anywhere the sketch might spend time, or the blink stretches. It is currently
+  called from loop()'s top, receiveMessage()'s wait loop, and holdQuiet().
+
+3.5  FUNCTIONS: matrixPush() / matrixClear() / matrixSet()
+  Thin wrappers over the frame buffer; matrixPush() calls renderBitmap().
+  matrixSet() bounds-checks and maps i to (row, col) as in 2.3.
+
+3.6  FUNCTIONS: the delay log
+  logAddr(slot)   returns LOG_BASE + slot * LOG_REC_SIZE. V3 introduces this so
+                  the record layout is known in exactly one place; V2 repeated
+                  the arithmetic in three functions.
+  logSync()       writes head+count and resets logSinceSync.
+  logBegin()      magic-number first-run check. If LOG_MAGIC is absent the log
+                  is initialised; otherwise head/count are read back and
+                  CLAMPED, so a corrupted header cannot index outside the log.
+  logAppend()     writes the 7-byte record, advances head, grows count, and
+                  calls logSync() only every LOG_SYNC_EVERY records.
+  logDump()       syncs first, then prints CSV oldest-first. Once the buffer has
+                  wrapped the oldest record is at logHead, not at slot 0, hence
+                  the start calculation.
+  logClear()      zeroes head/count, rewrites the magic, syncs.
+  serviceConsole()non-blocking; acts only on characters already buffered, so it
+                  costs nothing when USB is idle or unplugged.
+
+3.7  FUNCTION: holdQuiet(ms)
+  Holds the line silent for ms while calling serviceL() and serviceConsole() in
+  a tight loop. V2 used a bare delay() here, which froze the L LED mid-blink
+  and left console work to happen in the part of the cycle that costs a reply.
+
+  Nothing in holdQuiet() touches Serial1, so servicing the console cannot break
+  the message boundary: a long dump simply extends the silence, which is safe.
+
+3.8  FUNCTION: buildMessages()
+  Builds the outgoing line and the expected reply from the same i.
+
+    - payload[0..1] encode i; payload[2..7] are deterministic filler.
+    - exp is a bounded memcpy of payload (V2 used a second snprintf).
+    - out is ONE snprintf:
+          "%s%05u,%s,%d,%d"  <- TS_PREFIX, 34567+i, payload, xcoord, ycoord
+      V2 formatted the timestamp into a separate ts[16] first; that buffer and
+      its snprintf are gone.
+
+  Buffer sizing: out[48] against a worst case of 13+1+8+1+3+1+4 = 31 chars plus
+  terminator - ample. expected[16] against 8 chars plus terminator - ample, but
+  see 7.1 before putting a timestamp in it.
+
+3.9  FUNCTION: receiveMessage(buf, maxLen, endMicros, wantLen)
+  Hardware-UART receive with two exit conditions:
+
+    LENGTH   wantLen > 0 and idx == wantLen  -> return immediately.
+             This is the normal path in V3 and it saves the 8 ms gap wait.
+    GAP      no byte for RX_GAP_MS after at least one byte -> return.
+             The fallback for a short or garbled reply.
+    TIMEOUT  no byte at all within RX_TIMEOUT_MS -> return 0.
+    OVERFLOW idx would exceed maxLen-1 -> return 0 and discard.
+
+  '\r' and '\n' are consumed but not stored. serviceL() is called every pass so
+  the blink keeps time while waiting.
+
+  endMicros is taken when the byte is READ, not when it physically arrived.
+  With early echo most of the reply is already in the ring buffer by the time
+  this runs, so the figure is approximate at the sub-millisecond level - the
+  same caveat V2 had.
+
+  Anything the PYNQ sends BEYOND wantLen stays in the FIFO and is cleared by
+  the stale-RX drain at the top of the next cycle.
+
+3.10 FUNCTION: loop() - and the two timestamps
+  THE ONE SUBTLETY IN V3. The PYNQ echoes at our 2nd comma, which goes out at
+  ~23 ms of our ~32 ms transmission, so its 8-byte reply lands at ~32 ms -
+  essentially the same instant flush() returns.
+
+  That is harmless on the wire: Serial1 is a full-duplex hardware UART, D1 and
+  D0 are separate pins driven by separate silicon, and flush() drains only the
+  TRANSMIT side while reception continues in the background. The early bytes
+  wait in the receive ring buffer (8 bytes against a buffer of tens to hundreds
+  - no overflow risk) and receiveMessage() reads them straight back out.
+
+  What it DOES break is the arithmetic. V2 computed
+
+      delayUs = recvUs - sendUs;          // sendUs taken AFTER flush()
+
+  and with an early reply recvUs < sendUs, which on unsigned long underflows to
+  ~4.29 billion rather than going negative. V3 therefore keeps TWO timestamps:
+
+      txStartUs   taken BEFORE print()  -> anchors the round trip. It precedes
+                  everything, so the subtraction can never underflow.
+      txEndUs     taken AFTER flush()   -> anchors the quiet hold, so the line
+                  silence the PYNQ sees is still measured from the end of our
+                  transmission, exactly as in V2.
+
+  CONSEQUENCE: delay_us now INCLUDES our own ~32 ms transmit time. It is a true
+  end-to-end figure (first bit out -> last reply byte in) and it cannot drop
+  below ~32 ms however fast the PYNQ becomes, because that floor is the message
+  length at 9600 baud. The PYNQ's own LCD figure (~0.3 ms) measures only its
+  internal turnaround. Both are correct; they measure different spans.
+
+  STEP 7's hold: spent = (micros() - txEndUs)/1000. If spent < CYCLE_MS the
+  normal branch holds the remainder; otherwise the TX_GAP_MS safety net runs.
+  At RX_TIMEOUT_MS = 200 even a fully timed-out cycle spends ~200 ms, so the
+  normal branch always runs in practice.
+
+
+--------------------------------------------------------------------------------
+4. ARDUINO INPUT
+--------------------------------------------------------------------------------
+
+4.1  INPUT: D0  -  Serial1 RX, hardware UART, gap- and length-framed
+  Peripheral  Hardware UART (Serial1), 9600 baud, 8N1, normal polarity.
+  Content     THE PAYLOAD ONLY - 8 characters, no timestamp, no terminator.
+  Duration    8 chars x 10 bits / 9600 = about 8.3 ms on the wire.
+  Arrival     Starts ~23 ms into OUR transmission and finishes at ~32 ms, i.e.
+              about when flush() returns. Buffered by the UART until read.
+
+  Completion  Normally by LENGTH: 8 bytes in, return. By GAP (RX_GAP_MS = 8 ms)
+              only if fewer than 8 bytes arrive.
+
+  Verification is deliberately strict - length AND content:
+
+      matched = (n == (int)strlen(expected)) && (strcmp(rx, expected) == 0);
+
+  so a truncated reply that happens to prefix-match cannot pass.
+
+  WHAT THE SKETCH DOES NOT DO: there is no parity, no CRC and no retransmit. A
+  corrupted reply is indistinguishable from a wrong one, and a mismatch is
+  simply reported and moved past.
+
+  Stale-RX drain: the loop drains the FIFO before transmitting, so a late echo
+  from the previous cycle cannot be read as this cycle's reply. It runs BEFORE
+  txStartUs, so it can never discard the current reply.
+
+
+--------------------------------------------------------------------------------
+5. WHAT BOTH ENDS MUST AGREE ON
+--------------------------------------------------------------------------------
+  OUTBOUND (our D1 -> PYNQ AR0)
+    - baud exactly 9600, fixed in the PYNQ bitstream
+    - 8N1, LSB first, standard non-inverted polarity
+    - comma separator, no spaces
+    - AT LEAST TWO COMMAS, or the PYNQ cannot echo early and falls back to its
+      idle gap (which still works, just slower)
+    - NO terminator byte; the message is delimited by the silence after it
+    - inter-message silence LONGER than the PYNQ's GAP_MS of 60 ms. This is
+      still mandatory: without it the PYNQ never closes the previous message
+      and appends ours to it.
+
+  INBOUND (PYNQ AR1 -> our D0)
+    - same 9600 8N1 normal polarity
+    - content exactly the payload, no timestamp, no terminator
+    - exactly PAYLOAD_LEN = 8 bytes, or the length-based early exit will not
+      fire and the reply falls back to the 8 ms gap
+    - bytes contiguous within the reply
+
+  BOTH
+    - 3.3 V logic, common ground, crossed wiring
+    - the peer may reply while we are still transmitting. Any future peer must
+      not assume our transmission has finished before it answers, and any
+      future version of THIS sketch must not measure the round trip from the
+      end of its own transmission.
+
+
+--------------------------------------------------------------------------------
+6. KNOWN ISSUES / DISCREPANCIES IN THE CURRENT CODE
+--------------------------------------------------------------------------------
+  [1] NO CRC OR PARITY ANYWHERE.
+      Integrity rests entirely on the exact string compare. A corrupted reply
+      is indistinguishable from a wrong one. Acceptable for a link test; not
+      acceptable if this ever carries real data.
+
+  [2] DATA-FLASH WEAR.
+      One 7-byte record per cycle, plus a header sync every 16 records. This is
+      a large improvement on V2, which rewrote the header every cycle and whose
+      two header cells set the old ~14 h continuous-running figure. Flash is
+      still finite: set LOG_ENABLED = false for long unattended soaks.
+
+  [3] UP TO 15 RECENT LOG RECORDS CAN BE INVISIBLE AFTER A POWER LOSS.
+      The records themselves are written every cycle; only head/count lag, by
+      at most LOG_SYNC_EVERY - 1. logDump() syncs first, so a deliberate 'd' is
+      always complete. If the very tail matters, press 'd' before pulling
+      power, or lower LOG_SYNC_EVERY (see 7.7).
+
+  [4] NO AUTOMATIC RETRANSMIT.
+      A mismatched or missing reply is reported on the matrix, the L LED and
+      USB; the next cycle moves on to the next message.
+
+  [5] A MISMATCH AND A TIMEOUT ARE ONLY JUST DISTINGUISHABLE ON THE LED.
+      1-in-4 blinking versus no blinking at all. Watch the USB line if it
+      matters.
+
+  [6] delay_us HAS A ~32 ms FLOOR THAT IS NOT LINK LATENCY.
+      It is our own transmit time at 9600 baud, because the anchor is TX start
+      (see 3.10). This is correct and deliberate, but it means the figure will
+      not improve further however fast the PYNQ gets. The PYNQ's LCD figure is
+      the one that isolates its turnaround.
+
+  [7] matrixSet() SILENTLY IGNORES AN INDEX >= 96.
+      Raising NUM_MESSAGES above 96 gives no matrix feedback for the extra
+      messages (7.4).
+
+  [8] PAYLOAD UNIQUENESS ONLY HOLDS FOR i < 256.
+      payload[0..1] encode i/16 and i%16. Above 256 messages the payloads
+      repeat and a stale echo becomes undetectable. Widen the encoding first.
+
+  RESOLVED SINCE V2
+    - blinkL()'s 120 ms blocking delay (now non-blocking).
+    - The always-paid RX_GAP_MS wait (now a length exit).
+    - A 1 s penalty on every dead cycle (RX_TIMEOUT_MS now 200 ms).
+    - The header rewritten on every cycle (now every 16 records).
+    - Eight separate Serial.print() calls (now one buffered line).
+    - The TX_GAP_MS timeout-path fault inherited from early V2: with
+      RX_TIMEOUT_MS at 200 ms, spent stays below CYCLE_MS and that branch is no
+      longer reached at all.
+
+
+--------------------------------------------------------------------------------
+7. REQUESTED MODIFICATIONS
+--------------------------------------------------------------------------------
+
+================================================================
+7.1  EXPECT "timestamp,payload" BACK AGAIN
+================================================================
+  THE PEER MUST CHANGE AT THE SAME TIME - see the PYNQ handoff 8.1.
+
+  Then on this side the expected reply must include the timestamp:
+
+      -   char expected[16];
+      +   char expected[32];
+
+  AND THIS IS THE TRAP: "timestamp,payload" is 13 + 1 + 8 = 22 characters.
+  expected[16] cannot hold it, and snprintf/memcpy will TRUNCATE SILENTLY.
+  Every comparison then fails with no visible cause - the link looks broken
+  while being perfect. Resize the buffer in the same edit.
+
+  buildMessages() must then build exp as the first two fields rather than the
+  payload alone:
+
+      -   size_t n = (size_t)PAYLOAD_LEN;
+      -   if (n > expLen - 1) n = expLen - 1;
+      -   memcpy(exp, payload, n);
+      -   exp[n] = '\0';
+      +   snprintf(exp, expLen, "%s%05u,%s",
+      +            TS_PREFIX, (unsigned)(TS_TAIL_BASE + i), payload);
+
+  Also update the length exit in STEP 2, which currently assumes the reply is
+  PAYLOAD_LEN bytes:
+
+      -   int n = receiveMessage(rx, sizeof(rx), &recvUs, PAYLOAD_LEN);
+      +   int n = receiveMessage(rx, sizeof(rx), &recvUs, (int)strlen(expected));
+
+  Consequences: the reply grows from 8 to 22 characters, so it occupies the
+  wire for ~23 ms instead of ~8.3 ms. rx[64] is still ample. RX_GAP_MS = 8 ms is
+  still safe because the longer reply is still contiguous.
+
+================================================================
+7.2  USE 7-BIT DATA BYTES
+================================================================
+  On this side:
+
+      -   Serial1.begin(LINK_BAUD);
+      +   Serial1.begin(LINK_BAUD, SERIAL_7N1);
+
+  But the PYNQ CANNOT match this: its UART is 8N1 in the bitstream and there is
+  no call to change it. The closest the peer can do is mask incoming bytes with
+  c &= 0x7F, which is lossless here because every character this protocol uses
+  is below 0x80. In practice: do not do this unless the bitstream changes. It
+  buys nothing and breaks symmetry.
+
+================================================================
+7.3  IF THE INPUT HAD NO DELAY BETWEEN NEW DATA BYTES
+================================================================
+  Two different questions hide here.
+
+  (A) No gap between BYTES inside the reply.
+      Already the case, and already fine. Bytes within a message are contiguous
+      at 9600 and the length exit does not care about inter-byte timing at all.
+      Nothing to do.
+
+  (B) No gap between MESSAGES.
+      This is the one that genuinely breaks the protocol, and it breaks the
+      PEER, not this sketch. Without more than GAP_MS = 60 ms of silence the
+      PYNQ never closes the previous message, so it appends ours to it and
+      every message after the first is garbage. Early echo does NOT rescue
+      this: it removed the gap from the latency path, not from the protocol.
+
+      The only real fixes are a delimiter byte or a length-prefixed frame, on
+      both sides - see the PYNQ handoff 8.3. Note a delimiter must be a FULL
+      BYTE: a sub-byte idle gap is not observable at 9600 through the hardware
+      UART.
+
+================================================================
+7.4  CHANGE THE NUMBER OF MESSAGES OR THE MATRIX FILL ORDER
+================================================================
+  NUM_MESSAGES is independent of the matrix only up to 96.
+
+    BELOW 96: works as expected; the panel simply never fills completely before
+              the sequence restarts.
+    ABOVE 96: matrixSet()'s bounds guard silently IGNORES every index >= 96, so
+              the extra messages get no matrix feedback. Also note payload
+              uniqueness holds only for i < 256 (issue [8]).
+
+  To change the fill order, edit matrixSet(). For column-major, for example:
+
+      -   int row = i / MATRIX_COLS;
+      -   int col = i % MATRIX_COLS;
+      +   int row = i % MATRIX_ROWS;
+      +   int col = i / MATRIX_ROWS;
+
+  Nothing else depends on the mapping.
+
+================================================================
+7.5  RAISE THE CADENCE (LOWER CYCLE_MS)
+================================================================
+  CYCLE_MS = 500 ms is pacing, not a performance limit. V3's real per-cycle
+  work is ~35-40 ms, so there is a lot of slack. What bounds it:
+
+      minimum period = our message duration + the PYNQ's GAP_MS
+                     ~= 32 ms               + 60 ms              = ~92 ms
+
+  The gap is irreducible in this framing: the PYNQ must see 60 ms of silence to
+  close one message before the next begins. So:
+
+      -   const unsigned long CYCLE_MS      = 500;
+      +   const unsigned long CYCLE_MS      = 150;   // >= ~92 ms
+
+  At 150 ms a full 96-message sweep takes ~14 s instead of ~51 s. Do not go
+  below ~100 ms without also lowering the PYNQ's GAP_MS, and GAP_MS has a floor
+  of ~20-30 ms of Linux scheduler jitter.
+
+  BE AWARE this is the one change in this document that alters OBSERVABLE
+  behaviour: the matrix fills visibly faster. Decide it deliberately rather
+  than inheriting it from the latency work.
+
+================================================================
+7.6  GO BACK TO MEASURING FROM THE END OF TRANSMISSION
+================================================================
+  Only valid if the peer no longer echoes early (PYNQ handoff 8.6). If it does
+  still echo early, this WILL underflow.
+
+      -   delayUs = recvUs - txStartUs;
+      +   delayUs = recvUs - txEndUs;
+
+  If you want it to be safe either way, clamp instead:
+
+      +   delayUs = (recvUs > txEndUs) ? (recvUs - txEndUs) : 0;
+
+  but note 0 is also the timeout value, so the two cases become
+  indistinguishable in the log unless you filter on matched.
+
+================================================================
+7.7  TUNE OR DISABLE THE LOG HEADER SYNC INTERVAL
+================================================================
+      const int LOG_SYNC_EVERY = 16;
+
+  Lower it (e.g. 1) to restore V2's behaviour: every record's header is
+  persisted immediately, so nothing is ever invisible after a power loss, at
+  the cost of V2's flash wear. Raise it to trade more potential loss for less
+  wear. Set LOG_ENABLED = false to stop writing flash altogether.
+
+  Whatever you choose, keep the logSync() calls in logDump(), logClear() and
+  the sequence wrap - those are what make a deliberate dump complete.
+
+
+--------------------------------------------------------------------------------
+8. TIMING BUDGET
+--------------------------------------------------------------------------------
+  PER-MESSAGE, NORMAL (MATCHED) CYCLE
+
+    outgoing message, 28-31 chars at 9600 8N1       about 29-32 ms
+      (the PYNQ sees comma 2 at ~23 ms and starts replying then)
+    reply, 8 chars at 9600 8N1, OVERLAPPED          about  8.3 ms
+    ---------------------------------------------------------------
+    measured round trip, delay_us                   about 32 ms
+      = txStartUs (before print) -> recvUs (last reply byte)
+
+    receiveMessage() returns at the 8th byte               ~0 ms extra
+    matrix push + log write + USB debug line         a few ms
+    ---------------------------------------------------------------
+    spent, as measured in STEP 7 (from txEndUs)     about 5-10 ms
+    holdQuiet(CYCLE_MS - spent)                     about 490-495 ms
+    ---------------------------------------------------------------
+    TX-end to next TX-start                               500 ms
+    full cycle, TX-start to TX-start                about 532 ms
+
+    Line silence seen by the PYNQ                   about 500 ms
+    Full 96-message sweep                           about 51 s
+
+  PER-MESSAGE, TIMEOUT CYCLE
+
+    outgoing message                                about 29-32 ms
+    RX_TIMEOUT_MS with no byte                            200 ms
+    USB debug line                                   a few ms
+    ---------------------------------------------------------------
+    spent                                           about 205 ms
+    spent < CYCLE_MS, so holdQuiet(CYCLE_MS-spent)  about 295 ms
+    ---------------------------------------------------------------
+    Line silence seen by the PYNQ                   about 495 ms  (fine)
+
+    NOTE this is the V3 improvement that makes the old TX_GAP_MS fault
+    unreachable: in V2, RX_TIMEOUT_MS was 1000 ms, spent exceeded CYCLE_MS, the
+    else branch ran, and only TX_GAP_MS of silence was left.
+
+  WHERE V3 SAVED THE TIME (per cycle, versus V2)
+
+    blinkL() blocking delay                         -120 ms
+    always-paid RX_GAP_MS wait                        -8 ms
+    (timeout cycles only) RX_TIMEOUT_MS              -800 ms
+    ---------------------------------------------------------------
+    spent: ~200 ms  ->  ~5-10 ms
+
+    The saving is NOT spent on throughput - CYCLE_MS is unchanged - it is
+    spent as extra line silence, which makes the message boundary safer.
+
+  THE INEQUALITY THAT MUST HOLD
+
+        our_message_duration  <  PYNQ GAP_MS  <  our_inter_message_silence
+            (~29-32 ms)       <     60 ms     <      (~500 ms)
+
+    Left margin ~30 ms, right margin ~440 ms. Both comfortable, on both the
+    normal and the timeout path.
+
+  OUR OWN RECEIVE WINDOW
+        reply_inter_byte_gap  <  RX_GAP_MS  <  gap_before_the_next_reply
+            (~0.1 ms)         <    8 ms     <        (~500 ms)
+    Enormous margins, and in V3 the length exit means this threshold is rarely
+    consulted at all.
+
+  WHY THE TWO DELAY FIGURES DISAGREE
+    This sketch reports ~32 ms; the PYNQ's LCD reports ~0.3 ms. Both are
+    correct and they measure different spans:
+      - the PYNQ times from reading comma 2 to QUEUEING its reply, so it
+        excludes the 8.3 ms shift-out and everything on our side;
+      - this sketch times from its own first transmitted bit to the last byte
+        of the reply arriving, so it includes our full ~32 ms transmission.
+    The ~32 ms floor here is the message length at 9600 baud. If this figure
+    ever grows well beyond ~35 ms, suspect the PYNQ's loop being starved - see
+    ../PYNQ/V3_HANDOFF_PYNQ.txt section 10.2.
+
+
+--------------------------------------------------------------------------------
+9. KNOWN TRAPS - do not re-learn these the hard way
+--------------------------------------------------------------------------------
+ 1. Do NOT pinMode() D0 or D1. Serial1.begin() owns both and muxes them to the
+    UART peripheral.
+ 2. The link baud is 9600, fixed in the PYNQ's bitstream. It is not a free
+    choice on this side either.
+ 3. There is no terminator byte in either direction. Adding println() instead
+    of print() would append '\r''\n' - the PYNQ strips them, so it would appear
+    to work, while silently moving the end of the message by two byte times.
+ 4. Serial1.flush() is not optional. print() returns while D1 is still
+    transmitting; flush() is what makes txEndUs a known physical instant and
+    what makes the quiet hold mean anything.
+ 5. Draining the RX FIFO before each send is not optional. Without it a late
+    echo from the previous cycle is read as this cycle's reply. It must stay
+    BEFORE txStartUs, or it will discard the current reply.
+ 6. THE REPLY CAN ARRIVE BEFORE WE FINISH TRANSMITTING. This is normal for a
+    full-duplex UART and the bytes are safely buffered - but it means the round
+    trip MUST be anchored at txStartUs. Anchoring at txEndUs underflows an
+    unsigned long to ~4.29 billion. If delay_us ever prints a number near
+    4294967295, this is why.
+ 7. delay_us INCLUDES our own ~32 ms transmit time. That is deliberate (it is a
+    true end-to-end figure) but it means the number cannot go lower however
+    fast the PYNQ gets. Do not read it as link latency.
+ 8. GAP_MS silence between messages is still mandatory. Early echo removed the
+    gap from the latency path, not from the protocol. Without it the PYNQ
+    concatenates messages.
+ 9. serviceL() must be called from any loop that can take time, or the 120 ms
+    blink stretches to however long that loop ran.
+10. The L blink deadline uses (long)(millis() - lOffAtMs) >= 0. Do not
+    "simplify" it to millis() >= lOffAtMs - that breaks at the millis() wrap.
+11. matrixSet() silently ignores an index >= 96. Raising NUM_MESSAGES above 96
+    gives no matrix feedback for the extra messages (7.4).
+12. Every one of the 96 payloads must stay distinct, or a stale echo scores as
+    a match. The uniqueness comes from payload[0] and payload[1] encoding i/16
+    and i%16, which only holds for i < 256.
+13. logDump() runs inside loop() when 'd' is pressed, but V3 services the
+    console from holdQuiet(), i.e. while the line is already idle, so a dump no
+    longer costs a reply. If you move serviceConsole() back into the active part
+    of the cycle, that regression returns.
+14. delay_us is 0 on a timeout, and those rows ARE written to the log with
+    matched=0. Filter on matched when plotting, or the zeros will flatten the
+    graph.
+15. Up to LOG_SYNC_EVERY-1 recent records can be invisible after a power loss.
+    The records are written; only head/count lag. Press 'd' (which syncs) if
+    the tail matters.
+16. The expected[] buffer is 16 bytes and holds 8 characters. If you ever put a
+    timestamp in it, resize it FIRST - truncation is silent and makes a perfect
+    link look broken (7.1).
+
+================================================================================
+END OF HANDOFF
+================================================================================

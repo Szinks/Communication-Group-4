@@ -1,0 +1,560 @@
+// =============================================================================
+//  UNO R4 WiFi  <->  PYNQ  LASER-COMM LINK   -   V3 (OPTIMIZED)
+//  COMMENTED REFERENCE VERSION
+//
+//  This is the same sketch as V3_Arduino.txt in this folder. Only the comments
+//  differ: V3_Arduino.txt carries none at all, this file explains every block.
+//  The CODE in the two files is identical, line for line.
+// -----------------------------------------------------------------------------
+//  LINK
+//    OUT : Serial1 TX = D1  ->  PYNQ AR0 (RX)    9600 8N1, normal polarity
+//    IN  : Serial1 RX = D0  <-  PYNQ AR1 (TX)    9600 8N1, normal polarity
+//    GND <-> GND  (mandatory).  3.3 V logic both sides.
+//
+//  FRAMING is an IDLE GAP, not '\n' (PYNQ spec): a message ends after ~60 ms of
+//  silence. We send no terminator, flush, then stay quiet.
+//
+//  MESSAGE FORMAT  (unchanged from V2 - the wire bytes are identical)
+//    OUT : "timestamp,payload,Xcoord,Ycoord"   (PYNQ ignores past the 2nd comma)
+//    IN  : "payload"  ONLY   (the PYNQ echoes just the payload back)
+//
+//  96 distinct messages are sent in sequence, then the sequence restarts.
+//
+// -----------------------------------------------------------------------------
+//  V3 CHANGES vs V2  (no feature was added, removed or altered)
+// -----------------------------------------------------------------------------
+//   1. NON-BLOCKING L LED. blinkL()'s 120 ms delay() was ~60% of the per-cycle
+//      work. It is now a start/service pair driven by millis(). The LED is
+//      still on for exactly L_BLINK_MS; it just no longer stalls the link.
+//   2. LENGTH-AWARE RX EXIT. The reply is a known PAYLOAD_LEN bytes, so
+//      receiveMessage() returns the instant it has them instead of always
+//      burning RX_GAP_MS of silence first. The gap remains the fallback for a
+//      short or garbled reply.
+//   3. The PYNQ now echoes at the 2nd comma, so the reply can arrive BEFORE we
+//      finish transmitting. Round-trip is therefore measured from the START of
+//      transmission (txStartUs) - it can never underflow. The quiet-hold still
+//      measures from the END of transmission (txEndUs), so line silence is
+//      accounted for exactly as in V2.
+//   4. RX_TIMEOUT_MS 1000 -> 200. A healthy reply now lands in well under
+//      40 ms, so 200 ms is still a 5x margin, and a dead cycle costs 200 ms
+//      instead of a full second. Side effect: spent stays below CYCLE_MS even
+//      on a timeout, so the TX_GAP_MS branch is no longer reached in practice.
+//   5. The log no longer rewrites head+count on EVERY cycle - they are synced
+//      every LOG_SYNC_EVERY records (and on dump / clear / sequence wrap).
+//      Same records, same CSV, ~16x less wear on the two hottest flash cells.
+//   6. One buffered Serial.println() instead of eight Serial.print() calls.
+//   7. buildMessages() builds the whole line in ONE snprintf (the separate
+//      ts[16] buffer and its snprintf are gone) and copies the expected reply
+//      instead of re-formatting it.
+//
+// -----------------------------------------------------------------------------
+//  WHY RECEIVING WHILE STILL TRANSMITTING IS NOT A PROBLEM
+// -----------------------------------------------------------------------------
+//  Serial1 is a hardware UART, and UARTs are full-duplex: D1 (TX) and D0 (RX)
+//  are separate wires driven by separate silicon, so transmitting and
+//  receiving at the same time is normal operation, not an edge case.
+//
+//  The PYNQ echoes at our 2nd comma, which goes out at ~23 ms of our ~32 ms
+//  transmission. Its 8-byte reply therefore lands at ~32 ms - essentially the
+//  same instant flush() returns. Those early bytes are buffered by the UART
+//  receive ring buffer (flush() drains only the TX side, it does not stop
+//  reception) and receiveMessage() reads them straight back out. 8 bytes
+//  against a ring buffer of tens-to-hundreds of bytes cannot overflow.
+//
+//  The ONE thing this broke was the arithmetic, not the hardware - see
+//  change 3 above and STEP 1 below.
+//
+//  CADENCE: CYCLE_MS stays 500 ms. The PYNQ is comfortable down to ~92 ms
+//  spacing, so 500 ms keeps a ~5x margin on the message boundary.
+//
+//  INDICATORS  (only the L LED and the LED matrix are used - no TX/RX LEDs;
+//               the R4's silkscreen TX/RX LEDs belong to the USB side and
+//               cannot be addressed for Serial1)
+//    - Reply MATCHES the payload : light this message's matrix LED AND blink L,
+//                                  at the same time.
+//    - Reply received but WRONG  : matrix unchanged; blink L once every 4 ticks.
+//    - No reply (timeout)        : nothing blinks.
+//    Matrix fills from the TOP-LEFT, left-to-right, top row downward; 96
+//    messages fill the whole panel, then it clears and the sequence restarts.
+//
+//  Round-trip delay is logged to on-chip data flash; press 'd' over USB to dump
+//  it as CSV, 'c' to clear. (No .txt can be written on-board; this is the
+//  closest equivalent and survives power-off.)
+// =============================================================================
+
+#include "Arduino_LED_Matrix.h"   // onboard 12x8 matrix driver
+#include <EEPROM.h>               // R4 data-flash wrapper, used for the delay log
+
+// -----------------------------------------------------------------------------
+//  INDICATORS
+// -----------------------------------------------------------------------------
+// D13 is the onboard "L" LED and is active-HIGH on this board.
+// MISMATCH_BLINK_EVERY throttles the wrong-reply indication so a persistent
+// fault reads as an obvious slow stutter instead of a solid-looking light.
+const int L_PIN = LED_BUILTIN;               // D13 "L" LED (active-HIGH)
+const unsigned long L_BLINK_MS = 120;        // L on-time per blink
+const int MISMATCH_BLINK_EVERY = 4;          // on a wrong reply, blink L 1-in-4
+
+// Non-blocking L state. V2 held the CPU in delay(120) here, which was dead
+// time on the link and ~60% of the per-cycle work. V3 arms a deadline instead
+// and lets serviceL() switch the LED off from whatever loop happens to be
+// running - the receive wait, or the quiet hold.
+bool          lOn      = false;
+unsigned long lOffAtMs = 0;
+
+void blinkLStart() {
+  digitalWrite(L_PIN, HIGH);
+  lOn = true;
+  lOffAtMs = millis() + L_BLINK_MS;
+}
+
+// The subtraction is done in unsigned arithmetic and only THEN cast to signed,
+// which is the standard rollover-safe deadline test: it stays correct when
+// millis() wraps at ~49.7 days. Comparing millis() >= lOffAtMs directly would
+// misbehave across the wrap.
+void serviceL() {
+  if (lOn && (long)(millis() - lOffAtMs) >= 0) {
+    digitalWrite(L_PIN, LOW);
+    lOn = false;
+  }
+}
+
+// -----------------------------------------------------------------------------
+//  LINK TIMING  (dictated by the PYNQ bitstream / spec)
+// -----------------------------------------------------------------------------
+// LINK_BAUD is NOT a free choice: 9600 is fixed inside the PYNQ's FPGA
+// bitstream and there is no library call to change it. DEBUG_BAUD is the USB
+// CDC port, an independent peripheral, so it can be fast without affecting the
+// link.
+const unsigned long LINK_BAUD    = 9600;
+const unsigned long DEBUG_BAUD   = 115200;
+
+// GAP_MS: the PYNQ's real gap threshold, 60 ms. The PYNQ declares a message
+//   complete after this much RX silence, so our inter-message silence must stay
+//   longer than it. Used just below to derive TX_GAP_MS.
+// TX_GAP_MS: the silence we guarantee after our own TX on the TIMEOUT path
+//   only, set to GAP_MS + 40 = 100 ms so it stays safely above the PYNQ's
+//   60 ms gap. With RX_TIMEOUT_MS at 200 ms this branch is no longer reached
+//   in normal operation; it is kept as a safety net.
+// RX_GAP_MS: our own gap threshold for the PYNQ's reply. Now only the FALLBACK
+//   path - a well-formed reply exits on length instead (see receiveMessage).
+// RX_TIMEOUT_MS: how long to wait for the reply to START. With early echo the
+//   reply lands in well under 40 ms, so 200 ms is a ~5x margin.
+// CYCLE_MS: target cadence, deliberately unchanged. The extra headroom V3
+//   frees up is spent as line silence, not as throughput.
+const unsigned long GAP_MS        = 60;          // the PYNQ's real gap threshold (ms)
+const unsigned long TX_GAP_MS     = GAP_MS + 40; // 100 ms: silence after TX (> GAP_MS)
+const unsigned long RX_GAP_MS     = 8;           // RX silence that ends a message
+const unsigned long RX_TIMEOUT_MS = 200;         // wait for the reply to START
+const unsigned long CYCLE_MS      = 500;         // target cadence per message
+
+// -----------------------------------------------------------------------------
+//  MESSAGE SEQUENCE  (96 distinct messages)
+// -----------------------------------------------------------------------------
+// 96 is not arbitrary: it is exactly the number of LEDs on the matrix
+// (12 x 8), so one full sweep of the sequence fills the panel exactly once.
+//
+// The timestamp keeps the original "1748765334567" shape: 8 fixed digits plus a
+// 5-digit counter, so it is always 13 characters wide. The tail never exceeds
+// 34567 + 95 = 34662, so %05u never widens it.
+const int NUM_MESSAGES = 96;
+const char* TS_PREFIX       = "17487653";    // 8 fixed digits
+const unsigned int TS_TAIL_BASE = 34567;     // 5-digit tail, +1 per message
+const char* PAYLOAD_ALPHABET = "ABCDEF0123456789";   // 16 symbols
+const int   PAYLOAD_LEN = 8;
+
+// -----------------------------------------------------------------------------
+//  LED MATRIX
+// -----------------------------------------------------------------------------
+// frame[row][col]; row 0 is the TOP row, col 0 is the LEFT column.
+ArduinoLEDMatrix matrix;
+const int MATRIX_ROWS = 8;
+const int MATRIX_COLS = 12;                  // 96 LEDs, all used
+uint8_t frame[MATRIX_ROWS][MATRIX_COLS];
+
+// -----------------------------------------------------------------------------
+//  DELAY LOG  (on-chip data flash, survives power-off)
+// -----------------------------------------------------------------------------
+// There is no SD card and no filesystem on this board, so a real .txt cannot be
+// written standalone. This is the closest equivalent: a circular log in the
+// 8 KB data flash, dumped as CSV over USB on demand.
+//
+// Record = 2-byte message index, 4-byte delay in microseconds, 1-byte matched.
+// Footprint = LOG_BASE + LOG_CAPACITY * LOG_REC_SIZE = 8 + 1400 = 1408 bytes.
+// 200 records is about 2.1 full sweeps of the 96-message sequence.
+//
+// FLASH WEAR: V2 rewrote head+count on every single cycle, and those two cells
+// therefore wore out first - that is what set the old ~14 h continuous-running
+// figure. V3 syncs them every LOG_SYNC_EVERY records instead. The cost of a
+// power loss is that up to 15 of the most recent records may be invisible on
+// the next boot; the records themselves are still written every cycle.
+const bool LOG_ENABLED  = true;
+const int  LOG_CAPACITY = 200;
+const int  LOG_REC_SIZE = 7;
+const int  LOG_BASE     = 8;
+const int  LOG_MAGIC_ADDR = 0;
+const int  LOG_HEAD_ADDR  = 2;
+const int  LOG_COUNT_ADDR = 4;
+const uint16_t LOG_MAGIC  = 0x5A17;
+const int  LOG_SYNC_EVERY = 16;              // header flushes per 16 records
+uint16_t logHead  = 0;
+uint16_t logCount = 0;
+uint16_t logSinceSync = 0;
+
+// -----------------------------------------------------------------------------
+//  STATE
+// -----------------------------------------------------------------------------
+// tickCount counts message cycles and exists only to drive the 1-in-4 mismatch
+// blink; msgIndex is the position in the 96-message sweep.
+int msgIndex = 0;                            // 0 .. NUM_MESSAGES-1
+unsigned long tickCount = 0;                 // one per message cycle (a "tic")
+
+
+// =============================================================================
+//  MATRIX HELPERS  (fill: top-left, left-to-right, top row downward)
+//  matrixSet() silently IGNORES an index >= 96. That is deliberate bounds
+//  safety, but it also means raising NUM_MESSAGES above 96 gives no matrix
+//  feedback at all for the extra messages.
+// =============================================================================
+void matrixPush() { matrix.renderBitmap(frame, MATRIX_ROWS, MATRIX_COLS); }
+
+void matrixClear() {
+  for (int r = 0; r < MATRIX_ROWS; r++)
+    for (int c = 0; c < MATRIX_COLS; c++) frame[r][c] = 0;
+  matrixPush();
+}
+
+void matrixSet(int i) {
+  if (i < 0 || i >= MATRIX_ROWS * MATRIX_COLS) return;
+  int row = i / MATRIX_COLS;                 // top row first, downward
+  int col = i % MATRIX_COLS;                 // left to right
+  frame[row][col] = 1;
+  matrixPush();
+}
+
+
+// =============================================================================
+//  DELAY LOG HELPERS
+// =============================================================================
+// One place that knows the record layout, instead of V2's three copies of
+// LOG_BASE + slot * LOG_REC_SIZE.
+int logAddr(uint16_t slot) { return LOG_BASE + (int)slot * LOG_REC_SIZE; }
+
+// Persist head+count. V2 did this every cycle; these are the two cells that
+// wear out first, so V3 calls it every LOG_SYNC_EVERY records instead, plus on
+// dump, clear and sequence wrap.
+void logSync() {
+  EEPROM.put(LOG_HEAD_ADDR,  logHead);
+  EEPROM.put(LOG_COUNT_ADDR, logCount);
+  logSinceSync = 0;
+}
+
+// First-run detection by magic number: an unprogrammed or foreign data flash
+// will not match, so the log is initialised rather than read as garbage.
+void logBegin() {
+  if (!LOG_ENABLED) return;
+  uint16_t magic = 0;
+  EEPROM.get(LOG_MAGIC_ADDR, magic);
+  if (magic != LOG_MAGIC) {
+    logHead = 0; logCount = 0;
+    EEPROM.put(LOG_MAGIC_ADDR, LOG_MAGIC);
+    logSync();
+  } else {
+    EEPROM.get(LOG_HEAD_ADDR,  logHead);
+    EEPROM.get(LOG_COUNT_ADDR, logCount);
+    // Clamp defensively: a corrupted header must not index outside the log.
+    if (logHead >= LOG_CAPACITY) logHead = 0;
+    if (logCount > LOG_CAPACITY) logCount = LOG_CAPACITY;
+  }
+  logSinceSync = 0;
+}
+
+void logAppend(uint16_t idx, uint32_t delayUs, uint8_t matched) {
+  if (!LOG_ENABLED) return;
+  int addr = logAddr(logHead);
+  EEPROM.put(addr + 0, idx);
+  EEPROM.put(addr + 2, delayUs);
+  EEPROM.put(addr + 6, matched);
+  logHead = (logHead + 1) % LOG_CAPACITY;
+  if (logCount < LOG_CAPACITY) logCount++;
+  if (++logSinceSync >= LOG_SYNC_EVERY) logSync();   // not every cycle
+}
+
+// Oldest record first. Once the buffer has wrapped, the oldest record is the
+// one at logHead, not the one at slot 0 - hence the start calculation.
+// NOTE: this runs inside the cycle when 'd' is pressed. V3 services the
+// console from holdQuiet(), i.e. while the line is already idle, so a dump no
+// longer costs a reply.
+void logDump() {
+  logSync();                                 // make flash agree with RAM
+  Serial.println(F("--- BEGIN DELAY LOG (CSV) ---"));
+  Serial.println(F("record,msg_index,delay_us,delay_ms,matched"));
+  uint16_t start = (logCount == LOG_CAPACITY) ? logHead : 0;
+  for (uint16_t n = 0; n < logCount; n++) {
+    uint16_t slot = (start + n) % LOG_CAPACITY;
+    int addr = logAddr(slot);
+    uint16_t idx; uint32_t d; uint8_t m;
+    EEPROM.get(addr + 0, idx);
+    EEPROM.get(addr + 2, d);
+    EEPROM.get(addr + 6, m);
+    Serial.print(n);             Serial.print(',');
+    Serial.print(idx);           Serial.print(',');
+    Serial.print(d);             Serial.print(',');
+    Serial.print(d / 1000.0, 3); Serial.print(',');
+    Serial.println(m);
+  }
+  Serial.println(F("--- END DELAY LOG ---"));
+}
+
+void logClear() {
+  logHead = 0; logCount = 0;
+  EEPROM.put(LOG_MAGIC_ADDR, LOG_MAGIC);
+  logSync();
+  Serial.println(F("delay log cleared"));
+}
+
+// Non-blocking: it only acts on characters already buffered, so it costs
+// nothing when the USB port is idle or unplugged.
+void serviceConsole() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == 'd' || c == 'D') logDump();
+    else if (c == 'c' || c == 'C') logClear();
+  }
+}
+
+
+// =============================================================================
+//  holdQuiet()  - hold the line silent for ms, but keep the indicators and the
+//  USB console alive. V2 used a bare delay() here, which both froze the L LED
+//  mid-blink and pushed console work into the part of the cycle that costs a
+//  reply. Holding is idle time by definition, so it is the right place for it.
+//
+//  Nothing in here touches Serial1, so servicing the console cannot break the
+//  message boundary: a long dump simply extends the silence, which is safe.
+// =============================================================================
+void holdQuiet(unsigned long ms) {
+  unsigned long t0 = millis();
+  while (millis() - t0 < ms) {
+    serviceL();
+    serviceConsole();
+  }
+}
+
+
+// =============================================================================
+//  buildMessages()
+//    outgoing : "timestamp,payload,Xcoord,Ycoord"
+//    expected : "payload"                    (reply is the payload ONLY)
+//
+//  Both strings are derived from the same i, so the message and the reply it
+//  expects can never drift apart.
+//
+//  The first two payload characters encode i as (i/16, i%16), which is unique
+//  for every i < 256 and therefore for all 96 messages. That uniqueness is
+//  load-bearing: it is what makes a stale or duplicated echo DETECTABLE rather
+//  than silently acceptable.
+//
+//  V3: one snprintf for the whole line (V2's separate ts[16] buffer and its
+//  snprintf are gone) and a plain bounded copy for the expected reply.
+//
+//  Note Ycoord goes NEGATIVE from i = 82 (900 - 82*11 = -2), down to -145 at
+//  i = 95. Harmless: the PYNQ discards everything after the 2nd comma. The
+//  widest line is 13+1+8+1+3+1+4 = 31 chars, which is why out[] is 48.
+// =============================================================================
+void buildMessages(int i, char *out, size_t outLen, char *exp, size_t expLen) {
+  char payload[PAYLOAD_LEN + 1];
+  payload[0] = PAYLOAD_ALPHABET[(i / 16) % 16];
+  payload[1] = PAYLOAD_ALPHABET[i % 16];
+  for (int k = 2; k < PAYLOAD_LEN; k++)
+    payload[k] = PAYLOAD_ALPHABET[(i * 3 + k * 5) % 16];
+  payload[PAYLOAD_LEN] = '\0';
+
+  int xcoord = 100 + i * 7;
+  int ycoord = 900 - i * 11;
+
+  size_t n = (size_t)PAYLOAD_LEN;
+  if (n > expLen - 1) n = expLen - 1;
+  memcpy(exp, payload, n);
+  exp[n] = '\0';
+
+  snprintf(out, outLen, "%s%05u,%s,%d,%d",
+           TS_PREFIX, (unsigned)(TS_TAIL_BASE + i), payload, xcoord, ycoord);
+}
+
+
+// =============================================================================
+//  receiveMessage()  - hardware-UART receiver, idle-gap framed.
+//  Returns chars stored (buf null-terminated); 0 on timeout before any byte
+//  or on overflow. endMicros = micros() at the last byte received.
+//
+//  wantLen > 0 returns as soon as that many bytes are in, which skips the
+//  RX_GAP_MS wait on a well-formed reply. The gap path still closes anything
+//  shorter or garbled, so framing is unchanged for every other case. Anything
+//  the PYNQ sends BEYOND wantLen is left in the FIFO and cleared by the stale-
+//  RX drain at the top of the next cycle.
+//
+//  endMicros is taken when the byte is READ, not when it physically arrived.
+//  With early echo most of the reply is already sitting in the ring buffer by
+//  the time this runs, so the figure is approximate at the sub-millisecond
+//  level - the same caveat V2 had.
+// =============================================================================
+int receiveMessage(char *buf, int maxLen, unsigned long *endMicros, int wantLen) {
+  int idx = 0;
+  bool gotAny = false;
+  unsigned long startMs    = millis();
+  unsigned long lastByteMs = 0;
+  unsigned long lastByteUs = 0;
+
+  for (;;) {
+    serviceL();                              // keep the blink honest while waiting
+
+    if (Serial1.available()) {
+      char c = (char)Serial1.read();
+      lastByteMs = millis();
+      lastByteUs = micros();
+      gotAny = true;
+      if (c == '\r' || c == '\n') continue;
+      if (idx >= maxLen - 1) { buf[idx] = '\0'; return 0; }
+      buf[idx++] = c;
+
+      if (wantLen > 0 && idx == wantLen) {   // full reply in hand: done
+        buf[idx] = '\0';
+        *endMicros = lastByteUs;
+        return idx;
+      }
+    }
+    else if (gotAny) {
+      if (millis() - lastByteMs >= RX_GAP_MS) {
+        buf[idx] = '\0';
+        *endMicros = lastByteUs;
+        return idx;
+      }
+    }
+    else {
+      if (millis() - startMs >= RX_TIMEOUT_MS) { buf[idx] = '\0'; return 0; }
+    }
+  }
+}
+
+
+// =============================================================================
+//  setup()
+//  Note there is deliberately NO "while (!Serial)" wait: the board must run
+//  standalone from a charger with no host attached.
+//  Do NOT pinMode() D0 or D1 - Serial1.begin() owns both and muxes them to the
+//  UART peripheral.
+// =============================================================================
+void setup() {
+  Serial.begin(DEBUG_BAUD);                  // USB debug only
+  Serial1.begin(LINK_BAUD);                  // D1 TX / D0 RX, 9600 8N1 normal
+
+  pinMode(L_PIN, OUTPUT);
+  digitalWrite(L_PIN, LOW);                  // L starts off
+
+  matrix.begin();
+  matrixClear();                             // matrix OFF before any message
+
+  logBegin();
+  // No "while (!Serial)" - the board runs standalone from a charger.
+}
+
+
+// =============================================================================
+//  loop()  - one message of the 96-message sequence per pass
+// =============================================================================
+void loop() {
+  serviceL();
+  serviceConsole();                          // 'd' dump / 'c' clear
+  tickCount++;                               // this message is one matrix "tic"
+
+  // STEP 0 - BUILD THIS MESSAGE AND ITS EXPECTED (payload-only) REPLY
+  char out[48];
+  char expected[16];
+  buildMessages(msgIndex, out, sizeof(out), expected, sizeof(expected));
+
+  // Drain anything stale sitting in the RX FIFO. A late echo from the previous
+  // cycle would otherwise be read as THIS cycle's reply, and because every
+  // payload is distinct it would be scored as a mismatch. Draining first makes
+  // that impossible rather than merely unlikely.
+  while (Serial1.available()) Serial1.read();   // flush stale RX
+
+  // STEP 1 - TRANSMIT, then FLUSH (no '\n'; PYNQ frames on idle)
+  //   flush() blocks until the final stop bit has physically left D1. print()
+  //   alone returns while D1 is still transmitting, so without flush() the
+  //   line-silence accounting below would be meaningless.
+  //
+  //   TWO timestamps, because the two consumers want different spans:
+  //   txStartUs : anchors the round trip. The PYNQ echoes at our 2nd comma, so
+  //               the reply can land before flush() returns - measuring from
+  //               the END of TX would make recvUs < sendUs and underflow an
+  //               unsigned long to ~4.29e9. txStartUs precedes everything.
+  //   txEndUs   : anchors the quiet hold, exactly as V2 did, so the silence
+  //               the PYNQ sees is still measured from the end of our TX.
+  unsigned long txStartUs = micros();
+  Serial1.print(out);
+  Serial1.flush();
+  unsigned long txEndUs = micros();
+
+  // STEP 2 - RECEIVE (returns as soon as PAYLOAD_LEN bytes are in)
+  char rx[64];
+  unsigned long recvUs = 0;
+  int n = receiveMessage(rx, sizeof(rx), &recvUs, PAYLOAD_LEN);
+
+  // STEP 3 - VERIFY AND MEASURE (reply = payload only)
+  // Length AND content are both checked, so a truncated reply that happens to
+  // prefix-match cannot pass.
+  bool gotData = (n > 0);
+  bool matched = false;
+  unsigned long delayUs = 0;
+  if (gotData) {
+    matched = (n == (int)strlen(expected)) && (strcmp(rx, expected) == 0);
+    delayUs = recvUs - txStartUs;             // txStartUs precedes everything
+  }
+
+  // STEP 4 - LOG THE DELAY
+  // Timeout rows ARE written, with delay_us = 0 and matched = 0. Filter on
+  // matched when plotting or the zeros will flatten the graph.
+  logAppend((uint16_t)msgIndex, (uint32_t)delayUs, matched ? 1 : 0);
+
+  // STEP 5 - INDICATORS (L LED + matrix only; the blink no longer blocks)
+  if (matched) {
+    matrixSet(msgIndex);                     // matrix lights...
+    blinkLStart();                           // ...and L blinks at the same time
+  } else if (gotData) {
+    // Wrong reply: matrix unchanged; blink L once every 4 tics.
+    if (tickCount % MISMATCH_BLINK_EVERY == 0) blinkLStart();
+  }
+  // else: no data received -> nothing blinks.
+
+  // STEP 6 - DEBUG OVER USB (one buffered line instead of eight writes)
+  // snprintf truncates safely if the fields are ever widened, and a single
+  // println() means a slow USB host cannot stall the cycle part-way through.
+  char dbg[192];
+  snprintf(dbg, sizeof(dbg),
+           "i=%d tx=[%s] rx=[%s] exp=[%s] n=%d matched=%d delay_us=%lu",
+           msgIndex, out, rx, expected, n, matched ? 1 : 0,
+           (unsigned long)delayUs);
+  Serial.println(dbg);
+
+  // STEP 7 - HOLD THE LINE QUIET so the PYNQ sees a clean message boundary
+  // spent is measured from the END of our transmission, so this pins the
+  // cadence TX-end to TX-start at CYCLE_MS and leaves ~460 ms of line silence,
+  // far above the PYNQ's 60 ms gap threshold.
+  //
+  // The else branch is now effectively unreachable: with RX_TIMEOUT_MS = 200,
+  // even a fully timed-out cycle spends ~200 ms, which is below CYCLE_MS. It
+  // is kept as a safety net at GAP_MS + 40 = 100 ms.
+  unsigned long spent = (micros() - txEndUs) / 1000UL;
+  if (spent < CYCLE_MS) holdQuiet(CYCLE_MS - spent);
+  else                  holdQuiet(TX_GAP_MS);
+
+  // STEP 8 - ADVANCE; restart the sequence and clear the matrix at the end
+  msgIndex++;
+  if (msgIndex >= NUM_MESSAGES) {
+    msgIndex = 0;
+    matrixClear();
+    logSync();                               // persist head/count at the wrap
+    Serial.println(F("--- sequence complete, matrix cleared, restarting ---"));
+  }
+}

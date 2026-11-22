@@ -1,0 +1,685 @@
+/* =============================================================================
+ * V3 - Group 4 Laser Communication   (OPTIMIZED)   -   COMMENTED REFERENCE
+ *
+ * This is the same program as V3_PYNQ.txt in this folder. Only the comments
+ * differ: V3_PYNQ.txt carries none at all, this file explains every block.
+ * The CODE in the two files is identical, line for line.
+ *
+ * Pages 1-4. Page 4 is the comm screen: Received-only (Payload / Bits / Delay).
+ *
+ * -----------------------------------------------------------------------------
+ * V3 CHANGES vs V2  (no feature was added, removed or altered)
+ * -----------------------------------------------------------------------------
+ *   1. EARLY ECHO. The payload is fully known the moment the 2nd comma
+ *      arrives, so the reply is sent THEN instead of waiting GAP_MS for the
+ *      line to go idle. PYNQ-side turnaround drops from ~60 ms to ~0.3 ms.
+ *      The wire protocol is UNCHANGED: no delimiter byte is added, and the
+ *      bytes on the wire are byte-for-byte what V2 sent and received.
+ *   2. Idle-gap framing is RETAINED as the resync / fallback path
+ *      (GAP_MS = 60). A message carrying fewer than 2 commas still echoes
+ *      correctly, exactly as in V2.
+ *   3. keep_two() and the canon[160] buffer are GONE. get_payload() now takes
+ *      the field between comma 1 and comma 2 in a single pass over the string.
+ *   4. draw_payload() / draw_bits() / draw_delay() collapsed into one
+ *      draw_field(). Callers format their own text.
+ *   5. Page 2 "Connecting" repaints ONLY the three dots (24x18 px) instead of
+ *      the whole 240x240 screen every 400 ms. The 3-dot animation itself is
+ *      unchanged - same dots, same 400 ms cadence, same colour and position.
+ *   6. The Delay line is kept in MICROSECONDS and printed as X.XXX ms. The
+ *      turnaround is now a few hundred us, so whole milliseconds read "0".
+ *      Because the us value jitters, this line now redraws on every message
+ *      instead of almost never - harmless, as it is drawn after the echo.
+ *
+ * -----------------------------------------------------------------------------
+ * WHY EARLY ECHO IS SAFE, AND WHY IT NEEDS NO PROTOCOL CHANGE
+ * -----------------------------------------------------------------------------
+ * The peer sends   timestamp , payload , Xcoord , Ycoord
+ *                            ^         ^
+ *                           c1        c2    <- payload is COMPLETE here
+ *
+ * Everything after comma 2 is discarded by this program anyway, so there is
+ * nothing to wait for. V2 waited GAP_MS = 60 ms purely to learn "the message
+ * has ended" - information it did not actually need in order to reply.
+ *
+ * No new signal is introduced on the wire. That matters here, because a
+ * sub-byte idle gap is NOT observable at 9600 through the hardware UART; early
+ * echo sidesteps that problem instead of fighting it.
+ *
+ * -----------------------------------------------------------------------------
+ * CADENCE
+ * -----------------------------------------------------------------------------
+ * GAP_MS still bounds how closely two messages may follow each other: the
+ * previous message must be gap-closed before the next begins, or the two are
+ * concatenated in g_line. Minimum spacing is therefore
+ *     message duration + GAP_MS  ~=  32 ms + 60 ms  =  ~92 ms
+ * The peer sends every 500 ms, which leaves a ~5x margin.
+ *
+ * -----------------------------------------------------------------------------
+ * THE ONE DISPLAY FACT THAT EXPLAINS EVERY CLEAR BAND
+ * -----------------------------------------------------------------------------
+ * libpynq's font is BASELINE-ANCHORED: the y passed to displayDrawString is
+ * the glyph BOTTOM, so a line of text paints into rows y-16 .. y - ABOVE the
+ * y you asked for, not below it. Clearing y .. y+15 therefore erases blank
+ * space and leaves the old glyphs stacked on screen; a too-shallow band leaves
+ * a strip of old glyph tops that looks exactly like a row of dashes.
+ *
+ * Every dynamic line here clears y-CLR_UP .. y+CLR_DN = y-17 .. y+1:
+ *     this line's glyph        y-16 .. y        -> fully inside the band
+ *     the line above's glyph   y-40 .. y-24     -> ends above y-17, untouched
+ * The 24 px pitch between rows is what makes both true at once.
+ *
+ * LINK (unchanged from V2): hardware UART0, 9600 8N1 normal, both directions.
+ * The baud is fixed in the FPGA bitstream; there is no C call to change it.
+ * Page-4 N LED blinks off the monotonic clock, not off a loop counter.
+ * ===========================================================================*/
+
+#include <libpynq.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <time.h>
+
+/* ---- Pins -----------------------------------------------------------------
+ * Both directions live on UART0. AR0 is routed to the UART receiver and AR1 to
+ * the transmitter through the switchbox (see link_pins). The buttons and LEDs
+ * are the board's own, and Y/N/A map onto BTN3/BTN2/BTN1 and LD3/LD2/LD1. */
+#define RX_PIN  IO_AR0
+#define TX_PIN  IO_AR1
+
+#define BTN_Y  IO_BTN3
+#define BTN_N  IO_BTN2
+#define BTN_A  IO_BTN1
+#define LED_Y  IO_LD3
+#define LED_N  IO_LD2
+#define LED_A  IO_LD1
+
+/* ---- Display geometry -----------------------------------------------------
+ * The panel is 240x240 and the font cell is 8x16, so a row holds 30 glyphs.
+ * display.h is explicit that EVERY draw call "fail(s) with program exit if any
+ * pixel of the shape that is drawn is outside the display dimensions" - off
+ * screen is a dead process, not a clipped glyph. Hence safe_draw(). */
+#define DISPLAY_W   240
+#define DISPLAY_H   240
+#define FONT_W        8
+#define FONT_H       16
+#define MARGIN_X      5
+#define TITLE_Y      25    /* green page title (top-left) */
+
+/* ---- Start-UI body (pages 1-3) ---- */
+#define BODY_Y0      55
+#define BODY_DY      20
+
+/* ---- Comm-screen layout (page 4): header just under the title ----
+ * The three dynamic rows sit at a 24 px pitch below the header. That pitch is
+ * not cosmetic: it is what keeps the y-17 clear band from reaching the row
+ * above (see the header comment). */
+#define Y_RX_HDR     55    /* "Received Data:" (red, left) */
+#define Y_PL         79    /* Payload  (header + 24) */
+#define Y_BITS      103    /* Bits     (header + 48) */
+#define Y_DELAY     127    /* Delay    (header + 72) */
+#define Y_FOOTER    222
+
+/* Baseline-anchored clear band: glyph lives in y-16..y, so clear y-17..y+1. */
+#define CLR_UP       17
+#define CLR_DN        1
+
+/* "Connecting" is 10 chars; the 3 dots start right after it. Precomputing the
+ * dot band is what lets page 2 avoid a full-screen repaint. */
+#define CONNECT_LEN  10
+#define DOTS_X       (MARGIN_X + CONNECT_LEN * FONT_W)   /* 5 + 80 = 85 */
+#define DOTS_W       (3 * FONT_W)                        /* 24 px */
+
+/* ---- Timing ---------------------------------------------------------------
+ * GAP_MS is the message-boundary authority and the one constant that must stay
+ * coordinated with the peer. It cannot go much below ~20-30 ms: this is Linux
+ * userspace, and a scheduler stall longer than GAP_MS in mid-message would
+ * truncate it. V1 used 5 ms and split messages constantly.
+ * ACT_MS is only the latch behind the "Bits:" activity line.
+ * BLINK_MS is the page-4 / prompt LED half-period. */
+#define LOOP_MS           30
+#define BLINK_MS         600
+#define DETECT_SAMPLE_MS   5
+#define DOT_UPDATE_MS    400
+#define GAP_MS            60
+#define ACT_MS           600
+
+typedef enum { ANS_NONE = 0, ANS_Y, ANS_N, ANS_A } answer_t;
+typedef enum { PAGE1, PAGE2_CONNECT, PAGE3_READY, PAGE4_COMM } state_t;
+
+/* ===================== monotonic clock =====================
+ * CLOCK_MONOTONIC, never the wall clock: this is used for gap detection and
+ * for the delay figure, and a wall-clock step (NTP, manual set) would corrupt
+ * both. Microseconds in a uint64_t cannot wrap in any plausible runtime. */
+static uint64_t now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)(t.tv_nsec / 1000);
+}
+
+/* ===================== link routing =====================
+ * pynq_init() resets every switchbox pin to plain GPIO, so the UART routing
+ * has to be (re)applied after it - and after display_init(), because the LCD
+ * runs its SPI through the same switchbox. Getting that order wrong is a
+ * SILENT failure: the screen works and no bytes ever move. */
+static void link_pins(void)
+{
+    switchbox_set_pin(RX_PIN, SWB_UART0_RX);
+    switchbox_set_pin(TX_PIN, SWB_UART0_TX);
+}
+
+/* ===================== shared helpers =====================
+ * safe_draw() is the single most important function in the file. Because any
+ * out-of-bounds pixel kills the process, nothing draws text directly: this
+ * clips horizontally to the glyphs that actually fit, refuses a y that would
+ * run off the bottom, and bounds the copy into a local buffer.
+ *
+ * Note the vertical test is (y + FONT_H > DISPLAY_H). Under a baseline-
+ * anchored font that is conservative rather than exact - it rejects some y
+ * values that would in fact have fitted - which is the safe direction to err. */
+static void safe_draw(display_t *d, FontxFile *font, int x, int y,
+                      const char *text, uint16_t color)
+{
+    if (y < 0 || y + FONT_H > DISPLAY_H) return;
+    if (x < 0) x = 0;
+    int max_chars = (DISPLAY_W - x) / FONT_W;
+    if (max_chars <= 0) return;
+
+    char buf[48];
+    int n = (int)strlen(text);
+    if (n > max_chars)            n = max_chars;
+    if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+    memcpy(buf, text, n);
+    buf[n] = '\0';
+    displayDrawString(d, font, x, y, (uint8_t *)buf, color);
+}
+
+/* The buttons are active-HIGH on this board, and the LEDs likewise. */
+static bool pressed(int btn)          { return gpio_get_level(btn) == GPIO_LEVEL_HIGH; }
+static void set_led(int led, bool on) { gpio_set_level(led, on ? GPIO_LEVEL_HIGH : GPIO_LEVEL_LOW); }
+static void all_leds_off(void)        { set_led(LED_Y,false); set_led(LED_N,false); set_led(LED_A,false); }
+
+/* One dynamic text line: clear its baseline-anchored band, then draw.
+ * Replaces V2's draw_payload / draw_bits / draw_delay, which were the same
+ * three statements with a different string each time.
+ *
+ * displayDrawFillRect takes two CORNERS - (x1,y1,x2,y2) - NOT an origin plus a
+ * width and height. Passing w/h silently fills the wrong region, which reads
+ * on screen as "the clear does not work". */
+static void draw_field(display_t *d, FontxFile *font, int y, const char *text)
+{
+    displayDrawFillRect(d, 0, y - CLR_UP, DISPLAY_W - 1, y + CLR_DN, RGB_BLACK);
+    safe_draw(d, font, MARGIN_X, y, text, RGB_WHITE);
+}
+
+/* Footer: EXIT (N) left (white), "Laser Submodule" bottom-right GREEN.
+ * The brand is right-aligned by measuring it rather than by a magic number, so
+ * editing the string cannot push it off the panel: 15 chars x 8 px = 120 px,
+ * placed at x = 240-120-2 = 118, which clears the right edge by 2 px. */
+static void draw_footer_brand(display_t *d, FontxFile *font)
+{
+    safe_draw(d, font, MARGIN_X, Y_FOOTER, "EXIT (N)", RGB_WHITE);
+    const char *brand = "Laser Submodule";
+    int x = DISPLAY_W - (int)strlen(brand) * FONT_W - 2;   /* 240-120-2 = 118 */
+    safe_draw(d, font, x, Y_FOOTER, brand, RGB_GREEN);
+}
+
+/* Page number, TOP-right, right-aligned the same way. */
+static void draw_page_number(display_t *d, FontxFile *font, int page_no)
+{
+    char s[8];
+    snprintf(s, sizeof(s), "%d", page_no);
+    int x = DISPLAY_W - (int)strlen(s) * FONT_W - 2;
+    safe_draw(d, font, x, TITLE_Y, s, RGB_WHITE);
+}
+
+/* ===================== Start-UI drawing =====================
+ * Pages 1-3 are static, so a full repaint on entry is the right thing: it is
+ * one 240x240 fill per page TRANSITION, not per frame. Page 4 and page 2 are
+ * the ones that must never do this in a loop. */
+static void draw_page(display_t *d, FontxFile *font,
+                      const char *title, const char *body[], int n_body, int page_no)
+{
+    displayFillScreen(d, RGB_BLACK);
+    safe_draw(d, font, MARGIN_X, TITLE_Y, title, RGB_GREEN);
+    for (int i = 0; i < n_body; i++)
+        safe_draw(d, font, MARGIN_X, BODY_Y0 + i * BODY_DY, body[i], RGB_WHITE);
+    draw_footer_brand(d, font);
+    draw_page_number(d, font, page_no);
+}
+
+/* Blocks until one of the offered buttons is pressed, then waits for release
+ * so a single press cannot be read twice. The offered LEDs blink while the
+ * question is open and go solid while the button is held, which is the only
+ * feedback the operator gets that the press registered.
+ *
+ * N is accepted on every page as a universal EXIT, whatever allowY/allowA say. */
+static answer_t wait_for_answer(bool allowY, bool allowA)
+{
+    bool blink_on = false;
+    uint32_t elapsed = 0;
+
+    for (;;)
+    {
+        int btn = 0, led = 0;
+        answer_t ans = ANS_NONE;
+
+        if      (pressed(BTN_N))           { ans = ANS_N; btn = BTN_N; led = LED_N; }
+        else if (allowY && pressed(BTN_Y)) { ans = ANS_Y; btn = BTN_Y; led = LED_Y; }
+        else if (allowA && pressed(BTN_A)) { ans = ANS_A; btn = BTN_A; led = LED_A; }
+
+        if (ans != ANS_NONE)
+        {
+            all_leds_off();
+            set_led(led, true);
+            while (pressed(btn)) sleep_msec(10);
+            set_led(led, false);
+            return ans;
+        }
+
+        /* Counting LOOP_MS per iteration is honest HERE only because the loop
+           body does nothing but poll and sleep. On page 4 the same trick would
+           drift badly, which is why that LED is clocked from now_us(). */
+        if (elapsed >= BLINK_MS) { blink_on = !blink_on; elapsed = 0; }
+        set_led(LED_Y, allowY && blink_on);
+        set_led(LED_A, allowA && blink_on);
+        set_led(LED_N, blink_on);
+        sleep_msec(LOOP_MS);
+        elapsed += LOOP_MS;
+    }
+}
+
+/* Page-2 chrome: everything that does NOT change while connecting. Drawn once.
+ * V2 redrew all of this - plus a full displayFillScreen - every 400 ms purely
+ * to move three dots, which is ~115 KB over SPI 2.5 times a second. */
+static void draw_connecting_chrome(display_t *d, FontxFile *font)
+{
+    displayFillScreen(d, RGB_BLACK);
+    safe_draw(d, font, MARGIN_X, TITLE_Y, "Connecting", RGB_RED);
+    draw_footer_brand(d, font);
+    draw_page_number(d, font, 2);
+}
+
+/* Page-2 dots: the ONLY thing that changes. 24x18 px instead of 240x240.
+ * Same three dots, same positions, same colour and cadence as V2 - the
+ * animation is untouched, only the amount of repainting changed.
+ * Trailing spaces matter: they are what erases a dot that has gone away, and
+ * the band clear handles the glyph tops. */
+static void draw_connecting_dots(display_t *d, FontxFile *font, int dots)
+{
+    char s[4];
+    for (int i = 0; i < 3; i++) s[i] = (i < dots) ? '.' : ' ';
+    s[3] = '\0';
+
+    displayDrawFillRect(d, DOTS_X, TITLE_Y - CLR_UP,
+                        DOTS_X + DOTS_W - 1, TITLE_Y + CLR_DN, RGB_BLACK);
+    safe_draw(d, font, DOTS_X, TITLE_Y, s, RGB_RED);
+}
+
+/* Waits for the link to come up. Returns true if the operator pressed N.
+ *
+ * The link is declared up the moment uart_has_data() is true. Detecting it by
+ * counting GPIO edges does NOT work: a ~30 ms burst every half second is easy
+ * to miss between slow polls. The hardware FIFO catches the burst regardless
+ * of how slowly this loop runs, which is why a 5 ms sample period is fine. */
+static bool wait_for_signal(display_t *d, FontxFile *font)   /* true = EXIT */
+{
+    link_pins();
+    uart_reset_fifos(UART0);
+
+    int dots = 1;
+    uint32_t anim = 0, blink_t = 0;
+    bool blink_on = false;
+
+    all_leds_off();
+    draw_connecting_chrome(d, font);
+    draw_connecting_dots(d, font, dots);
+
+    while (!uart_has_data(UART0))
+    {
+        if (pressed(BTN_N)) { while (pressed(BTN_N)) sleep_msec(10); set_led(LED_N, false); return true; }
+
+        if (anim >= DOT_UPDATE_MS) { dots = (dots % 3) + 1; draw_connecting_dots(d, font, dots); anim = 0; }
+        if (blink_t >= BLINK_MS)   { blink_on = !blink_on; set_led(LED_N, blink_on); blink_t = 0; }
+
+        sleep_msec(DETECT_SAMPLE_MS);
+        anim    += DETECT_SAMPLE_MS;
+        blink_t += DETECT_SAMPLE_MS;
+    }
+    set_led(LED_N, false);
+    return false;
+}
+
+/* ===================== message parsing =====================
+ * copy_field() copies the half-open range [start,end) into dst, skipping any
+ * leading spaces and always null-terminating within cap. Every field extracted
+ * anywhere in this program goes through it, so the bound is in one place. */
+static void copy_field(char *dst, int cap, const char *start, const char *end)
+{
+    while (start < end && *start == ' ') start++;
+    int n = (int)(end - start);
+    if (n < 0) n = 0;
+    if (n > cap - 1) n = cap - 1;
+    memcpy(dst, start, n);
+    dst[n] = '\0';
+}
+
+/* Payload = the field BETWEEN comma 1 and comma 2, in one pass.
+ * V2 reached the same result in two passes and a 160-byte scratch buffer:
+ * keep_two() copied the message truncated at comma 2 into canon[], then
+ * get_payload() rescanned canon[] for comma 1. Both are gone.
+ *
+ * Fallbacks are identical to V2:
+ *   no comma 2    -> the field runs to the end of the string
+ *   no comma at all -> the whole message is the payload
+ * This function is now only the FALLBACK path: in normal operation pump_rx()
+ * slices the payload out as comma 2 lands and this is never called. */
+static void get_payload(const char *msg, char *pl, int cap)
+{
+    const char *end = msg + strlen(msg);
+    const char *c1  = strchr(msg, ',');
+    if (!c1) { copy_field(pl, cap, msg, end); return; }
+    const char *c2  = strchr(c1 + 1, ',');
+    copy_field(pl, cap, c1 + 1, c2 ? c2 : end);
+}
+
+/* ===================== UART0 receive, early-echo + gap framing ==============
+ * g_line        the message currently being assembled
+ * g_commas/g_c1 comma bookkeeping, so the payload can be sliced on the fly
+ * g_echoed      this message's payload has already been handed over
+ * g_payload     the newest payload, ready to transmit
+ * g_last_rx_us  stamped on every byte; drives both gap detection and rx_busy
+ *
+ * IMPORTANT: g_last_rx_us is stamped when the byte is READ OUT of the FIFO,
+ * not when it physically arrived. That is why nothing in the page-4 loop may
+ * block: starve this function and two messages can be read back-to-back with
+ * no apparent gap between them, and get concatenated into one bogus message. */
+static char     g_line[160];
+static int      g_len = 0;
+static int      g_commas = 0;       /* commas seen in the message being built */
+static int      g_c1 = 0;           /* index of comma 1 inside g_line */
+static bool     g_echoed = false;   /* payload already handed to the main loop */
+static uint64_t g_last_rx_us = 0;
+static char     g_payload[64];      /* newest payload, ready to send */
+static uint64_t g_pending_end_us = 0;
+static bool     g_has_pending = false;
+static uint64_t g_last_tx_us = 0;
+
+static void rx_reset(void)
+{
+    g_len = 0; g_commas = 0; g_c1 = 0; g_echoed = false;
+}
+
+/* Drains the FIFO. The moment comma 2 lands, the payload is complete, so it is
+ * extracted and flagged for the main loop - no need to wait out GAP_MS.
+ *
+ * NOTE: this function only FLAGS, it never transmits. send_line() calls
+ * pump_rx() between its own bytes, so transmitting from in here would recurse
+ * into send_line(). Keeping the send in the main loop makes that impossible,
+ * and costs at most one loop iteration (~1 ms) of extra latency.
+ *
+ * On overflow the whole message is dropped and the state reset - a resync,
+ * identical in spirit to V2's g_len = 0. */
+static void pump_rx(void)
+{
+    while (uart_has_data(UART0))
+    {
+        uint8_t c = uart_recv(UART0);
+        g_last_rx_us = now_us();
+
+        if (c == '\r' || c == '\n') continue;
+
+        if (g_len >= (int)sizeof(g_line) - 1) { rx_reset(); continue; }
+
+        g_line[g_len] = (char)c;
+
+        if (c == ',')
+        {
+            g_commas++;
+            if (g_commas == 1)
+            {
+                g_c1 = g_len;
+            }
+            else if (g_commas == 2 && !g_echoed)
+            {
+                /* g_line + g_len points AT comma 2, which is the exclusive end
+                   of the payload field. g_len is not incremented yet. */
+                copy_field(g_payload, (int)sizeof g_payload,
+                           g_line + g_c1 + 1, g_line + g_len);
+                g_pending_end_us = g_last_rx_us;
+                g_has_pending    = true;
+                g_echoed         = true;
+            }
+        }
+        g_len++;
+    }
+}
+
+/* Still the message-boundary authority: closes the message, resyncs for the
+ * next one, and acts as the fallback for anything that never produced a 2nd
+ * comma. Without this reset the next message would be appended to g_line and
+ * both would be garbage - which is why GAP_MS of silence between messages is
+ * still mandatory even though the echo no longer waits for it. */
+static void check_gap(void)
+{
+    if (g_len == 0) return;
+    if ((now_us() - g_last_rx_us) < (uint64_t)GAP_MS * 1000u) return;
+
+    g_line[g_len] = '\0';
+
+    if (!g_echoed)                       /* fewer than 2 commas: V2 behaviour */
+    {
+        get_payload(g_line, g_payload, (int)sizeof g_payload);
+        g_pending_end_us = g_last_rx_us;
+        g_has_pending    = true;
+    }
+    rx_reset();
+}
+
+/* ===================== UART0 transmit =====================
+ * pump_rx() between bytes so the receive FIFO is never left unattended during
+ * a transmission - with early echo the peer may still be sending while we
+ * reply, and those bytes must not be dropped.
+ *
+ * g_last_tx_us is stamped at QUEUE time, not at shift-out: it records when the
+ * last byte entered the TX FIFO, excluding the ~8.3 ms needed to clock 8
+ * characters onto the wire at 9600. The peer's own round-trip figure includes
+ * that wire time, so the two numbers will never agree exactly - and that is
+ * correct, not a bug. */
+static void send_line(const char *s)
+{
+    for (int i = 0; s[i] != '\0'; i++)
+    {
+        uart_send(UART0, (uint8_t)s[i]);
+        pump_rx();
+    }
+    g_last_tx_us = now_us();
+}
+
+/* "Bits:" is an activity latch, not a bit-level view: true if any byte arrived
+ * within the last ACT_MS. The g_last_rx_us != 0 test keeps it reading Idle
+ * before the very first byte instead of claiming activity at boot. */
+static bool rx_busy(void) { return g_last_rx_us && (now_us() - g_last_rx_us) < (uint64_t)ACT_MS * 1000u; }
+
+/* ===================== page 4 =====================
+ * The heart of the program, and the one loop whose timing matters.
+ *
+ * Order inside the loop is deliberate:
+ *   1. service the link   (pump_rx, check_gap)
+ *   2. reply IMMEDIATELY if a payload is ready
+ *   3. only THEN touch the LCD
+ * Drawing before replying would put SPI traffic on the critical path and is
+ * exactly the mistake that made V2's predecessor show an 860 ms delay.
+ *
+ * Static chrome is drawn once on entry; each of the three dynamic rows then
+ * redraws only when its own value changes. */
+void communication_screen(display_t *d, FontxFile *font)
+{
+    link_pins();
+    uart_reset_fifos(UART0);
+
+    char pl[64]; pl[0] = '\0';
+    char line[80];   /* >= "Payload: " (9) + pl (<=63) + NUL = 73; also
+                        silences -Wformat-truncation, which bounds by pl's
+                        array size rather than by the 8 chars really used */
+    unsigned delay_us = 0; bool delay_ok = false;
+
+    /* p_* are the "previously drawn" shadows that make the partial redraw
+       possible. p_delay_us starts at a value no measurement can equal so the
+       first real reading always draws. */
+    char p_pl[64]; p_pl[0] = '\0';
+    bool p_rx = false;
+    unsigned p_delay_us = 0xFFFFFFFFu; bool p_delay_ok = false;
+
+    uint64_t blink_prev_us = now_us();
+    bool blink_on = false;
+
+    rx_reset();
+    g_has_pending = false;
+
+    /* ---- static chrome, drawn once ---- */
+    displayFillScreen(d, RGB_BLACK);
+    safe_draw(d, font, MARGIN_X, TITLE_Y, "Communication", RGB_GREEN);
+    safe_draw(d, font, MARGIN_X, Y_RX_HDR, "Received Data:", RGB_RED);
+    draw_footer_brand(d, font);
+    draw_page_number(d, font, 4);
+    draw_field(d, font, Y_PL,    "Payload:");      /* blank, no dashes */
+    draw_field(d, font, Y_BITS,  "Bits: Idle");
+    draw_field(d, font, Y_DELAY, "Delay:");
+
+    for (;;)
+    {
+        if (pressed(BTN_N)) { while (pressed(BTN_N)) sleep_msec(10); set_led(LED_N, false); return; }
+
+        pump_rx();
+        check_gap();
+
+        if (g_has_pending)
+        {
+            g_has_pending = false;
+            uint64_t t_in = g_pending_end_us;
+
+            /* Snapshot before transmitting: send_line() pumps RX between bytes
+               and could overwrite g_payload if the peer were already sending
+               the next message. */
+            strcpy(pl, g_payload);
+
+            send_line(pl);                          /* TRANSMIT PAYLOAD ONLY */
+
+            /* comma 2 seen -> reply queued. A few hundred microseconds. */
+            delay_us = (unsigned)(g_last_tx_us - t_in);
+            delay_ok = true;
+        }
+
+        /* ---- each line redraws ONLY when its own value changes ---- */
+        if (strcmp(pl, p_pl))
+        {
+            snprintf(line, sizeof line, "Payload: %s", pl);
+            draw_field(d, font, Y_PL, line);
+            strcpy(p_pl, pl);
+        }
+
+        bool rb = rx_busy();
+        if (rb != p_rx)
+        {
+            snprintf(line, sizeof line, "Bits: %s", rb ? "Data Bytes" : "Idle");
+            draw_field(d, font, Y_BITS, line);
+            p_rx = rb;
+        }
+
+        if (delay_us != p_delay_us || delay_ok != p_delay_ok)
+        {
+            /* Microsecond resolution printed as X.XXX ms: the PYNQ turnaround
+               is now well under 1 ms, so whole milliseconds would read "0". */
+            if (delay_ok) snprintf(line, sizeof line, "Delay: %u.%03u ms",
+                                   delay_us / 1000u, delay_us % 1000u);
+            else          snprintf(line, sizeof line, "Delay:");
+            draw_field(d, font, Y_DELAY, line);
+            p_delay_us = delay_us; p_delay_ok = delay_ok;
+        }
+
+        /* Phase-preserving blink: advance the deadline by exactly BLINK_MS
+           rather than restarting from now, and never count loop iterations.
+           An iteration that also sent a reply and redrew a line takes far
+           longer than 1 ms, so a counter would visibly fall behind. */
+        if (now_us() - blink_prev_us >= (uint64_t)BLINK_MS * 1000u)
+        {
+            blink_prev_us += (uint64_t)BLINK_MS * 1000u;
+            blink_on = !blink_on;
+            set_led(LED_N, blink_on);
+        }
+
+        sleep_msec(1);
+    }
+}
+
+/* ===================== main =====================
+ * INITIALISATION ORDER IS LOAD-BEARING:
+ *   pynq_init()    resets every switchbox pin to GPIO
+ *   display_init() the LCD routes its SPI through that same switchbox
+ *   link_pins()    re-route AR0/AR1 to UART0
+ *   uart_init()    bring the UART up on the now-correct pins
+ * Any other order is a silent failure - the screen works, no bytes move.
+ *
+ * The four-state machine never returns; state changes come only from button
+ * presses or from the arrival of serial data. pynq_destroy() below is
+ * unreachable in practice and kept only for symmetry. */
+int main(void)
+{
+    pynq_init();
+    gpio_init();
+
+    display_t display;
+    display_init(&display);
+    FontxFile font[2];
+    InitFontx(font, "../../fonts/ILGH16XB.FNT", "");
+    displaySetFontDirection(&display, TEXT_DIRECTION0);
+
+    link_pins();
+    uart_init(UART0);
+    uart_reset_fifos(UART0);
+
+    gpio_set_direction(BTN_Y, GPIO_DIR_INPUT);
+    gpio_set_direction(BTN_N, GPIO_DIR_INPUT);
+    gpio_set_direction(BTN_A, GPIO_DIR_INPUT);
+    gpio_set_direction(LED_Y, GPIO_DIR_OUTPUT);
+    gpio_set_direction(LED_N, GPIO_DIR_OUTPUT);
+    gpio_set_direction(LED_A, GPIO_DIR_OUTPUT);
+    all_leds_off();
+
+    state_t state = PAGE1;
+
+    for (;;)
+    {
+        if (state == PAGE1)
+        {
+            const char *body[] = { "Ready for Connection? (Y)" };
+            draw_page(&display, font, "Hello Universe.", body, 1, 1);
+            if (wait_for_answer(true, false) == ANS_Y) state = PAGE2_CONNECT;
+            else                                       state = PAGE1;
+        }
+        else if (state == PAGE2_CONNECT)
+        {
+            if (wait_for_signal(&display, font)) state = PAGE1;
+            else                                 state = PAGE3_READY;
+        }
+        else if (state == PAGE3_READY)
+        {
+            const char *body[] = { "Proceed to", "Communication? (Y/A)" };
+            draw_page(&display, font, "Ready for Communication", body, 2, 3);
+            answer_t a = wait_for_answer(true, true);
+            if      (a == ANS_Y) state = PAGE4_COMM;
+            else if (a == ANS_A) state = PAGE2_CONNECT;
+            else                 state = PAGE1;
+        }
+        else if (state == PAGE4_COMM)
+        {
+            communication_screen(&display, font);
+            state = PAGE1;
+        }
+    }
+
+    pynq_destroy();
+    return 0;
+}

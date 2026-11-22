@@ -1,0 +1,436 @@
+#include <libpynq.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <time.h>
+
+#define RX_PIN  IO_AR0
+#define TX_PIN  IO_AR1
+
+#define BTN_Y  IO_BTN3
+#define BTN_N  IO_BTN2
+#define BTN_A  IO_BTN1
+#define LED_Y  IO_LD3
+#define LED_N  IO_LD2
+#define LED_A  IO_LD1
+
+#define DISPLAY_W   240
+#define DISPLAY_H   240
+#define FONT_W        8
+#define FONT_H       16
+#define MARGIN_X      5
+#define TITLE_Y      25
+
+#define BODY_Y0      55
+#define BODY_DY      20
+
+#define Y_RX_HDR     55
+#define Y_PL         79
+#define Y_BITS      103
+#define Y_DELAY     127
+#define Y_FOOTER    222
+
+#define CLR_UP       17
+#define CLR_DN        1
+
+#define CONNECT_LEN  10
+#define DOTS_X       (MARGIN_X + CONNECT_LEN * FONT_W)
+#define DOTS_W       (3 * FONT_W)
+
+#define LOOP_MS           30
+#define BLINK_MS         600
+#define DETECT_SAMPLE_MS   5
+#define DOT_UPDATE_MS    400
+#define GAP_MS            60
+#define ACT_MS           600
+
+typedef enum { ANS_NONE = 0, ANS_Y, ANS_N, ANS_A } answer_t;
+typedef enum { PAGE1, PAGE2_CONNECT, PAGE3_READY, PAGE4_COMM } state_t;
+
+static uint64_t now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)(t.tv_nsec / 1000);
+}
+
+static void link_pins(void)
+{
+    switchbox_set_pin(RX_PIN, SWB_UART0_RX);
+    switchbox_set_pin(TX_PIN, SWB_UART0_TX);
+}
+
+static void safe_draw(display_t *d, FontxFile *font, int x, int y,
+                      const char *text, uint16_t color)
+{
+    if (y < 0 || y + FONT_H > DISPLAY_H) return;
+    if (x < 0) x = 0;
+    int max_chars = (DISPLAY_W - x) / FONT_W;
+    if (max_chars <= 0) return;
+
+    char buf[48];
+    int n = (int)strlen(text);
+    if (n > max_chars)            n = max_chars;
+    if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+    memcpy(buf, text, n);
+    buf[n] = '\0';
+    displayDrawString(d, font, x, y, (uint8_t *)buf, color);
+}
+
+static bool pressed(int btn)          { return gpio_get_level(btn) == GPIO_LEVEL_HIGH; }
+static void set_led(int led, bool on) { gpio_set_level(led, on ? GPIO_LEVEL_HIGH : GPIO_LEVEL_LOW); }
+static void all_leds_off(void)        { set_led(LED_Y,false); set_led(LED_N,false); set_led(LED_A,false); }
+
+static void draw_field(display_t *d, FontxFile *font, int y, const char *text)
+{
+    displayDrawFillRect(d, 0, y - CLR_UP, DISPLAY_W - 1, y + CLR_DN, RGB_BLACK);
+    safe_draw(d, font, MARGIN_X, y, text, RGB_WHITE);
+}
+
+static void draw_footer_brand(display_t *d, FontxFile *font)
+{
+    safe_draw(d, font, MARGIN_X, Y_FOOTER, "EXIT (N)", RGB_WHITE);
+    const char *brand = "Laser Submodule";
+    int x = DISPLAY_W - (int)strlen(brand) * FONT_W - 2;
+    safe_draw(d, font, x, Y_FOOTER, brand, RGB_GREEN);
+}
+
+static void draw_page_number(display_t *d, FontxFile *font, int page_no)
+{
+    char s[8];
+    snprintf(s, sizeof(s), "%d", page_no);
+    int x = DISPLAY_W - (int)strlen(s) * FONT_W - 2;
+    safe_draw(d, font, x, TITLE_Y, s, RGB_WHITE);
+}
+
+static void draw_page(display_t *d, FontxFile *font,
+                      const char *title, const char *body[], int n_body, int page_no)
+{
+    displayFillScreen(d, RGB_BLACK);
+    safe_draw(d, font, MARGIN_X, TITLE_Y, title, RGB_GREEN);
+    for (int i = 0; i < n_body; i++)
+        safe_draw(d, font, MARGIN_X, BODY_Y0 + i * BODY_DY, body[i], RGB_WHITE);
+    draw_footer_brand(d, font);
+    draw_page_number(d, font, page_no);
+}
+
+static answer_t wait_for_answer(bool allowY, bool allowA)
+{
+    bool blink_on = false;
+    uint32_t elapsed = 0;
+
+    for (;;)
+    {
+        int btn = 0, led = 0;
+        answer_t ans = ANS_NONE;
+
+        if      (pressed(BTN_N))           { ans = ANS_N; btn = BTN_N; led = LED_N; }
+        else if (allowY && pressed(BTN_Y)) { ans = ANS_Y; btn = BTN_Y; led = LED_Y; }
+        else if (allowA && pressed(BTN_A)) { ans = ANS_A; btn = BTN_A; led = LED_A; }
+
+        if (ans != ANS_NONE)
+        {
+            all_leds_off();
+            set_led(led, true);
+            while (pressed(btn)) sleep_msec(10);
+            set_led(led, false);
+            return ans;
+        }
+
+        if (elapsed >= BLINK_MS) { blink_on = !blink_on; elapsed = 0; }
+        set_led(LED_Y, allowY && blink_on);
+        set_led(LED_A, allowA && blink_on);
+        set_led(LED_N, blink_on);
+        sleep_msec(LOOP_MS);
+        elapsed += LOOP_MS;
+    }
+}
+
+static void draw_connecting_chrome(display_t *d, FontxFile *font)
+{
+    displayFillScreen(d, RGB_BLACK);
+    safe_draw(d, font, MARGIN_X, TITLE_Y, "Connecting", RGB_RED);
+    draw_footer_brand(d, font);
+    draw_page_number(d, font, 2);
+}
+
+static void draw_connecting_dots(display_t *d, FontxFile *font, int dots)
+{
+    char s[4];
+    for (int i = 0; i < 3; i++) s[i] = (i < dots) ? '.' : ' ';
+    s[3] = '\0';
+
+    displayDrawFillRect(d, DOTS_X, TITLE_Y - CLR_UP,
+                        DOTS_X + DOTS_W - 1, TITLE_Y + CLR_DN, RGB_BLACK);
+    safe_draw(d, font, DOTS_X, TITLE_Y, s, RGB_RED);
+}
+
+static bool wait_for_signal(display_t *d, FontxFile *font)
+{
+    link_pins();
+    uart_reset_fifos(UART0);
+
+    int dots = 1;
+    uint32_t anim = 0, blink_t = 0;
+    bool blink_on = false;
+
+    all_leds_off();
+    draw_connecting_chrome(d, font);
+    draw_connecting_dots(d, font, dots);
+
+    while (!uart_has_data(UART0))
+    {
+        if (pressed(BTN_N)) { while (pressed(BTN_N)) sleep_msec(10); set_led(LED_N, false); return true; }
+
+        if (anim >= DOT_UPDATE_MS) { dots = (dots % 3) + 1; draw_connecting_dots(d, font, dots); anim = 0; }
+        if (blink_t >= BLINK_MS)   { blink_on = !blink_on; set_led(LED_N, blink_on); blink_t = 0; }
+
+        sleep_msec(DETECT_SAMPLE_MS);
+        anim    += DETECT_SAMPLE_MS;
+        blink_t += DETECT_SAMPLE_MS;
+    }
+    set_led(LED_N, false);
+    return false;
+}
+
+static void copy_field(char *dst, int cap, const char *start, const char *end)
+{
+    while (start < end && *start == ' ') start++;
+    int n = (int)(end - start);
+    if (n < 0) n = 0;
+    if (n > cap - 1) n = cap - 1;
+    memcpy(dst, start, n);
+    dst[n] = '\0';
+}
+
+static void get_payload(const char *msg, char *pl, int cap)
+{
+    const char *end = msg + strlen(msg);
+    const char *c1  = strchr(msg, ',');
+    if (!c1) { copy_field(pl, cap, msg, end); return; }
+    const char *c2  = strchr(c1 + 1, ',');
+    copy_field(pl, cap, c1 + 1, c2 ? c2 : end);
+}
+
+static char     g_line[160];
+static int      g_len = 0;
+static int      g_commas = 0;
+static int      g_c1 = 0;
+static bool     g_echoed = false;
+static uint64_t g_last_rx_us = 0;
+static char     g_payload[64];
+static uint64_t g_pending_end_us = 0;
+static bool     g_has_pending = false;
+static uint64_t g_last_tx_us = 0;
+
+static void rx_reset(void)
+{
+    g_len = 0; g_commas = 0; g_c1 = 0; g_echoed = false;
+}
+
+static void pump_rx(void)
+{
+    while (uart_has_data(UART0))
+    {
+        uint8_t c = uart_recv(UART0);
+        g_last_rx_us = now_us();
+
+        if (c == '\r' || c == '\n') continue;
+
+        if (g_len >= (int)sizeof(g_line) - 1) { rx_reset(); continue; }
+
+        g_line[g_len] = (char)c;
+
+        if (c == ',')
+        {
+            g_commas++;
+            if (g_commas == 1)
+            {
+                g_c1 = g_len;
+            }
+            else if (g_commas == 2 && !g_echoed)
+            {
+
+                copy_field(g_payload, (int)sizeof g_payload,
+                           g_line + g_c1 + 1, g_line + g_len);
+                g_pending_end_us = g_last_rx_us;
+                g_has_pending    = true;
+                g_echoed         = true;
+            }
+        }
+        g_len++;
+    }
+}
+
+static void check_gap(void)
+{
+    if (g_len == 0) return;
+    if ((now_us() - g_last_rx_us) < (uint64_t)GAP_MS * 1000u) return;
+
+    g_line[g_len] = '\0';
+
+    if (!g_echoed)
+    {
+        get_payload(g_line, g_payload, (int)sizeof g_payload);
+        g_pending_end_us = g_last_rx_us;
+        g_has_pending    = true;
+    }
+    rx_reset();
+}
+
+static void send_line(const char *s)
+{
+    for (int i = 0; s[i] != '\0'; i++)
+    {
+        uart_send(UART0, (uint8_t)s[i]);
+        pump_rx();
+    }
+    g_last_tx_us = now_us();
+}
+
+static bool rx_busy(void) { return g_last_rx_us && (now_us() - g_last_rx_us) < (uint64_t)ACT_MS * 1000u; }
+
+void communication_screen(display_t *d, FontxFile *font)
+{
+    link_pins();
+    uart_reset_fifos(UART0);
+
+    char pl[64]; pl[0] = '\0';
+    char line[80];
+
+    unsigned delay_us = 0; bool delay_ok = false;
+
+    char p_pl[64]; p_pl[0] = '\0';
+    bool p_rx = false;
+    unsigned p_delay_us = 0xFFFFFFFFu; bool p_delay_ok = false;
+
+    uint64_t blink_prev_us = now_us();
+    bool blink_on = false;
+
+    rx_reset();
+    g_has_pending = false;
+
+    displayFillScreen(d, RGB_BLACK);
+    safe_draw(d, font, MARGIN_X, TITLE_Y, "Communication", RGB_GREEN);
+    safe_draw(d, font, MARGIN_X, Y_RX_HDR, "Received Data:", RGB_RED);
+    draw_footer_brand(d, font);
+    draw_page_number(d, font, 4);
+    draw_field(d, font, Y_PL,    "Payload:");
+    draw_field(d, font, Y_BITS,  "Bits: Idle");
+    draw_field(d, font, Y_DELAY, "Delay:");
+
+    for (;;)
+    {
+        if (pressed(BTN_N)) { while (pressed(BTN_N)) sleep_msec(10); set_led(LED_N, false); return; }
+
+        pump_rx();
+        check_gap();
+
+        if (g_has_pending)
+        {
+            g_has_pending = false;
+            uint64_t t_in = g_pending_end_us;
+
+            strcpy(pl, g_payload);
+
+            send_line(pl);
+
+            delay_us = (unsigned)(g_last_tx_us - t_in);
+            delay_ok = true;
+        }
+
+        if (strcmp(pl, p_pl))
+        {
+            snprintf(line, sizeof line, "Payload: %s", pl);
+            draw_field(d, font, Y_PL, line);
+            strcpy(p_pl, pl);
+        }
+
+        bool rb = rx_busy();
+        if (rb != p_rx)
+        {
+            snprintf(line, sizeof line, "Bits: %s", rb ? "Data Bytes" : "Idle");
+            draw_field(d, font, Y_BITS, line);
+            p_rx = rb;
+        }
+
+        if (delay_us != p_delay_us || delay_ok != p_delay_ok)
+        {
+
+            if (delay_ok) snprintf(line, sizeof line, "Delay: %u.%03u ms",
+                                   delay_us / 1000u, delay_us % 1000u);
+            else          snprintf(line, sizeof line, "Delay:");
+            draw_field(d, font, Y_DELAY, line);
+            p_delay_us = delay_us; p_delay_ok = delay_ok;
+        }
+
+        if (now_us() - blink_prev_us >= (uint64_t)BLINK_MS * 1000u)
+        {
+            blink_prev_us += (uint64_t)BLINK_MS * 1000u;
+            blink_on = !blink_on;
+            set_led(LED_N, blink_on);
+        }
+
+        sleep_msec(1);
+    }
+}
+
+int main(void)
+{
+    pynq_init();
+    gpio_init();
+
+    display_t display;
+    display_init(&display);
+    FontxFile font[2];
+    InitFontx(font, "../../fonts/ILGH16XB.FNT", "");
+    displaySetFontDirection(&display, TEXT_DIRECTION0);
+
+    link_pins();
+    uart_init(UART0);
+    uart_reset_fifos(UART0);
+
+    gpio_set_direction(BTN_Y, GPIO_DIR_INPUT);
+    gpio_set_direction(BTN_N, GPIO_DIR_INPUT);
+    gpio_set_direction(BTN_A, GPIO_DIR_INPUT);
+    gpio_set_direction(LED_Y, GPIO_DIR_OUTPUT);
+    gpio_set_direction(LED_N, GPIO_DIR_OUTPUT);
+    gpio_set_direction(LED_A, GPIO_DIR_OUTPUT);
+    all_leds_off();
+
+    state_t state = PAGE1;
+
+    for (;;)
+    {
+        if (state == PAGE1)
+        {
+            const char *body[] = { "Ready for Connection? (Y)" };
+            draw_page(&display, font, "Hello Universe.", body, 1, 1);
+            if (wait_for_answer(true, false) == ANS_Y) state = PAGE2_CONNECT;
+            else                                       state = PAGE1;
+        }
+        else if (state == PAGE2_CONNECT)
+        {
+            if (wait_for_signal(&display, font)) state = PAGE1;
+            else                                 state = PAGE3_READY;
+        }
+        else if (state == PAGE3_READY)
+        {
+            const char *body[] = { "Proceed to", "Communication? (Y/A)" };
+            draw_page(&display, font, "Ready for Communication", body, 2, 3);
+            answer_t a = wait_for_answer(true, true);
+            if      (a == ANS_Y) state = PAGE4_COMM;
+            else if (a == ANS_A) state = PAGE2_CONNECT;
+            else                 state = PAGE1;
+        }
+        else if (state == PAGE4_COMM)
+        {
+            communication_screen(&display, font);
+            state = PAGE1;
+        }
+    }
+
+    pynq_destroy();
+    return 0;
+}

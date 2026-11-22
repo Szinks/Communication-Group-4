@@ -1,0 +1,285 @@
+#include "Arduino_LED_Matrix.h"
+#include <EEPROM.h>
+
+const int L_PIN = LED_BUILTIN;
+const unsigned long L_BLINK_MS = 120;
+const int MISMATCH_BLINK_EVERY = 4;
+
+bool          lOn      = false;
+unsigned long lOffAtMs = 0;
+
+void blinkLStart() {
+  digitalWrite(L_PIN, HIGH);
+  lOn = true;
+  lOffAtMs = millis() + L_BLINK_MS;
+}
+
+void serviceL() {
+  if (lOn && (long)(millis() - lOffAtMs) >= 0) {
+    digitalWrite(L_PIN, LOW);
+    lOn = false;
+  }
+}
+
+const unsigned long LINK_BAUD    = 9600;
+const unsigned long DEBUG_BAUD   = 115200;
+
+const unsigned long GAP_MS        = 60;
+const unsigned long TX_GAP_MS     = GAP_MS + 40;
+const unsigned long RX_GAP_MS     = 8;
+const unsigned long RX_TIMEOUT_MS = 200;
+const unsigned long CYCLE_MS      = 500;
+
+const int NUM_MESSAGES = 96;
+const char* TS_PREFIX       = "17487653";
+const unsigned int TS_TAIL_BASE = 34567;
+const char* PAYLOAD_ALPHABET = "ABCDEF0123456789";
+const int   PAYLOAD_LEN = 8;
+
+ArduinoLEDMatrix matrix;
+const int MATRIX_ROWS = 8;
+const int MATRIX_COLS = 12;
+uint8_t frame[MATRIX_ROWS][MATRIX_COLS];
+
+const bool LOG_ENABLED  = true;
+const int  LOG_CAPACITY = 200;
+const int  LOG_REC_SIZE = 7;
+const int  LOG_BASE     = 8;
+const int  LOG_MAGIC_ADDR = 0;
+const int  LOG_HEAD_ADDR  = 2;
+const int  LOG_COUNT_ADDR = 4;
+const uint16_t LOG_MAGIC  = 0x5A17;
+const int  LOG_SYNC_EVERY = 16;
+uint16_t logHead  = 0;
+uint16_t logCount = 0;
+uint16_t logSinceSync = 0;
+
+int msgIndex = 0;
+unsigned long tickCount = 0;
+
+void matrixPush() { matrix.renderBitmap(frame, MATRIX_ROWS, MATRIX_COLS); }
+
+void matrixClear() {
+  for (int r = 0; r < MATRIX_ROWS; r++)
+    for (int c = 0; c < MATRIX_COLS; c++) frame[r][c] = 0;
+  matrixPush();
+}
+
+void matrixSet(int i) {
+  if (i < 0 || i >= MATRIX_ROWS * MATRIX_COLS) return;
+  int row = i / MATRIX_COLS;
+  int col = i % MATRIX_COLS;
+  frame[row][col] = 1;
+  matrixPush();
+}
+
+int logAddr(uint16_t slot) { return LOG_BASE + (int)slot * LOG_REC_SIZE; }
+
+void logSync() {
+  EEPROM.put(LOG_HEAD_ADDR,  logHead);
+  EEPROM.put(LOG_COUNT_ADDR, logCount);
+  logSinceSync = 0;
+}
+
+void logBegin() {
+  if (!LOG_ENABLED) return;
+  uint16_t magic = 0;
+  EEPROM.get(LOG_MAGIC_ADDR, magic);
+  if (magic != LOG_MAGIC) {
+    logHead = 0; logCount = 0;
+    EEPROM.put(LOG_MAGIC_ADDR, LOG_MAGIC);
+    logSync();
+  } else {
+    EEPROM.get(LOG_HEAD_ADDR,  logHead);
+    EEPROM.get(LOG_COUNT_ADDR, logCount);
+
+    if (logHead >= LOG_CAPACITY) logHead = 0;
+    if (logCount > LOG_CAPACITY) logCount = LOG_CAPACITY;
+  }
+  logSinceSync = 0;
+}
+
+void logAppend(uint16_t idx, uint32_t delayUs, uint8_t matched) {
+  if (!LOG_ENABLED) return;
+  int addr = logAddr(logHead);
+  EEPROM.put(addr + 0, idx);
+  EEPROM.put(addr + 2, delayUs);
+  EEPROM.put(addr + 6, matched);
+  logHead = (logHead + 1) % LOG_CAPACITY;
+  if (logCount < LOG_CAPACITY) logCount++;
+  if (++logSinceSync >= LOG_SYNC_EVERY) logSync();
+}
+
+void logDump() {
+  logSync();
+  Serial.println(F("--- BEGIN DELAY LOG (CSV) ---"));
+  Serial.println(F("record,msg_index,delay_us,delay_ms,matched"));
+  uint16_t start = (logCount == LOG_CAPACITY) ? logHead : 0;
+  for (uint16_t n = 0; n < logCount; n++) {
+    uint16_t slot = (start + n) % LOG_CAPACITY;
+    int addr = logAddr(slot);
+    uint16_t idx; uint32_t d; uint8_t m;
+    EEPROM.get(addr + 0, idx);
+    EEPROM.get(addr + 2, d);
+    EEPROM.get(addr + 6, m);
+    Serial.print(n);             Serial.print(',');
+    Serial.print(idx);           Serial.print(',');
+    Serial.print(d);             Serial.print(',');
+    Serial.print(d / 1000.0, 3); Serial.print(',');
+    Serial.println(m);
+  }
+  Serial.println(F("--- END DELAY LOG ---"));
+}
+
+void logClear() {
+  logHead = 0; logCount = 0;
+  EEPROM.put(LOG_MAGIC_ADDR, LOG_MAGIC);
+  logSync();
+  Serial.println(F("delay log cleared"));
+}
+
+void serviceConsole() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == 'd' || c == 'D') logDump();
+    else if (c == 'c' || c == 'C') logClear();
+  }
+}
+
+void holdQuiet(unsigned long ms) {
+  unsigned long t0 = millis();
+  while (millis() - t0 < ms) {
+    serviceL();
+    serviceConsole();
+  }
+}
+
+void buildMessages(int i, char *out, size_t outLen, char *exp, size_t expLen) {
+  char payload[PAYLOAD_LEN + 1];
+  payload[0] = PAYLOAD_ALPHABET[(i / 16) % 16];
+  payload[1] = PAYLOAD_ALPHABET[i % 16];
+  for (int k = 2; k < PAYLOAD_LEN; k++)
+    payload[k] = PAYLOAD_ALPHABET[(i * 3 + k * 5) % 16];
+  payload[PAYLOAD_LEN] = '\0';
+
+  int xcoord = 100 + i * 7;
+  int ycoord = 900 - i * 11;
+
+  size_t n = (size_t)PAYLOAD_LEN;
+  if (n > expLen - 1) n = expLen - 1;
+  memcpy(exp, payload, n);
+  exp[n] = '\0';
+
+  snprintf(out, outLen, "%s%05u,%s,%d,%d",
+           TS_PREFIX, (unsigned)(TS_TAIL_BASE + i), payload, xcoord, ycoord);
+}
+
+int receiveMessage(char *buf, int maxLen, unsigned long *endMicros, int wantLen) {
+  int idx = 0;
+  bool gotAny = false;
+  unsigned long startMs    = millis();
+  unsigned long lastByteMs = 0;
+  unsigned long lastByteUs = 0;
+
+  for (;;) {
+    serviceL();
+
+    if (Serial1.available()) {
+      char c = (char)Serial1.read();
+      lastByteMs = millis();
+      lastByteUs = micros();
+      gotAny = true;
+      if (c == '\r' || c == '\n') continue;
+      if (idx >= maxLen - 1) { buf[idx] = '\0'; return 0; }
+      buf[idx++] = c;
+
+      if (wantLen > 0 && idx == wantLen) {
+        buf[idx] = '\0';
+        *endMicros = lastByteUs;
+        return idx;
+      }
+    }
+    else if (gotAny) {
+      if (millis() - lastByteMs >= RX_GAP_MS) {
+        buf[idx] = '\0';
+        *endMicros = lastByteUs;
+        return idx;
+      }
+    }
+    else {
+      if (millis() - startMs >= RX_TIMEOUT_MS) { buf[idx] = '\0'; return 0; }
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(DEBUG_BAUD);
+  Serial1.begin(LINK_BAUD);
+
+  pinMode(L_PIN, OUTPUT);
+  digitalWrite(L_PIN, LOW);
+
+  matrix.begin();
+  matrixClear();
+
+  logBegin();
+
+}
+
+void loop() {
+  serviceL();
+  serviceConsole();
+  tickCount++;
+
+  char out[48];
+  char expected[16];
+  buildMessages(msgIndex, out, sizeof(out), expected, sizeof(expected));
+
+  while (Serial1.available()) Serial1.read();
+
+  unsigned long txStartUs = micros();
+  Serial1.print(out);
+  Serial1.flush();
+  unsigned long txEndUs = micros();
+
+  char rx[64];
+  unsigned long recvUs = 0;
+  int n = receiveMessage(rx, sizeof(rx), &recvUs, PAYLOAD_LEN);
+
+  bool gotData = (n > 0);
+  bool matched = false;
+  unsigned long delayUs = 0;
+  if (gotData) {
+    matched = (n == (int)strlen(expected)) && (strcmp(rx, expected) == 0);
+    delayUs = recvUs - txStartUs;
+  }
+
+  logAppend((uint16_t)msgIndex, (uint32_t)delayUs, matched ? 1 : 0);
+
+  if (matched) {
+    matrixSet(msgIndex);
+    blinkLStart();
+  } else if (gotData) {
+
+    if (tickCount % MISMATCH_BLINK_EVERY == 0) blinkLStart();
+  }
+
+  char dbg[192];
+  snprintf(dbg, sizeof(dbg),
+           "i=%d tx=[%s] rx=[%s] exp=[%s] n=%d matched=%d delay_us=%lu",
+           msgIndex, out, rx, expected, n, matched ? 1 : 0,
+           (unsigned long)delayUs);
+  Serial.println(dbg);
+
+  unsigned long spent = (micros() - txEndUs) / 1000UL;
+  if (spent < CYCLE_MS) holdQuiet(CYCLE_MS - spent);
+  else                  holdQuiet(TX_GAP_MS);
+
+  msgIndex++;
+  if (msgIndex >= NUM_MESSAGES) {
+    msgIndex = 0;
+    matrixClear();
+    logSync();
+    Serial.println(F("--- sequence complete, matrix cleared, restarting ---"));
+  }
+}

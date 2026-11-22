@@ -1,0 +1,213 @@
+================================================================================
+V3 - OPTIMIZATION NOTES
+Group 4 Laser Communication   |   course 5EWC0
+Base: Before V3 / Laser_V2_Before_OPTIMIZATION / V2_2__PYNQ_Before_OP
+
+Files in this folder:
+  PYNQ/V3_PYNQ.txt                   working source, NO comments
+  PYNQ/V3_PYNQCode_Commented.txt     same program, fully commented
+  PYNQ/V3_README.txt                 overview, wiring, constants, limitations
+  PYNQ/V3_HANDOFF_PYNQ.txt           full handoff, block by block
+  Arduino/V3_Arduino.txt             working sketch, NO comments
+  Arduino/V3_ArduinoCode_Commented.txt  same sketch, fully commented
+  Arduino/V3_README.txt              overview, protocol, indicators, log
+  Arduino/V3_HANDOFF.txt             full handoff, block by block
+  V3_OPTIMIZATION_NOTES.txt          this file - the WHY behind each change
+
+Each side's two code files are verified identical once comments and blank
+lines are stripped: one program printed two ways, not two drafts.
+================================================================================
+
+0. WHAT THIS IS
+--------------------------------------------------------------------------------
+V3 is a pure optimization pass over V2. No feature was added, removed or
+changed. The bytes on the wire are byte-for-byte identical to V2:
+
+    OUT (Arduino -> PYNQ) : "timestamp,payload,Xcoord,Ycoord"   no terminator
+    IN  (PYNQ -> Arduino) : "payload"                           no terminator
+
+Same 4 pages, same 3-dot "Connecting" animation, same Payload / Bits / Delay
+screen, same 96-message sweep, same LED matrix map, same L-LED meanings, same
+CSV delay log over USB, same 9600 8N1 both ways.
+
+
+1. THE ONE CHANGE THAT MATTERS: EARLY ECHO
+--------------------------------------------------------------------------------
+In V2 the PYNQ waited GAP_MS = 60 ms of line silence before it was willing to
+say "the message has ended", and only then parsed and replied. That 60 ms was
+~86% of the whole measured round trip.
+
+But the payload does not need the end of the message. The format is
+
+        timestamp , payload , Xcoord , Ycoord
+                  ^         ^
+                 c1        c2      <- payload is complete HERE
+
+so the payload is fully known the instant comma 2 arrives - roughly 7 ms before
+the peer even finishes transmitting, and 60 ms before the gap would have fired.
+V3 echoes at comma 2.
+
+This needs NO protocol change. No delimiter byte is added, nothing new has to
+be observable on the wire, and the idle gap is still what closes the message
+and resynchronises the receiver. That matters here, because a sub-byte idle
+gap is not observable at 9600 through the hardware UART - early echo sidesteps
+that question entirely rather than fighting it.
+
+Fallback is preserved: if a message carries fewer than 2 commas, nothing is
+echoed early and check_gap() handles it exactly as V2 did.
+
+
+2. TIMING, BEFORE AND AFTER
+--------------------------------------------------------------------------------
+PYNQ-side "Delay:" on the LCD   (last inbound byte of interest -> reply queued)
+
+    V2    ~60 ms      dominated by GAP_MS
+    V3    ~0.3 ms     comma 2 -> main loop pickup (<=1 ms) -> queue
+
+The figure fell by more than two orders of magnitude, which broke the DISPLAY
+rather than the measurement: V2 printed whole milliseconds, so the first build
+of V3 read "Delay: 0 ms". The value is now kept in microseconds and printed as
+X.XXX ms, e.g. "Delay: 0.312 ms". Because the microsecond value jitters, that
+line redraws on every message instead of almost never - harmless, since it is
+drawn after the echo and is off the critical path.
+
+Arduino-side round trip, as logged in delay_us
+
+    V2    ~68-72 ms   measured from END of transmission
+    V3    ~32 ms      measured from START of transmission (see section 4)
+
+    End-to-end, like for like (TX start -> reply in hand):
+    V2  ~102 ms   ->   V3  ~32 ms      about 3.2x faster
+
+Arduino per-cycle work (the "spent" figure in STEP 7)
+
+    V2    ~200 ms     of which blinkL() alone was 120 ms
+    V3    ~35-40 ms   blink no longer blocks; RX exits at the 8th byte
+
+Cadence is deliberately UNCHANGED at CYCLE_MS = 500 ms. The extra headroom is
+spent as line silence, not as throughput.
+
+
+3. HOW FAST CAN MESSAGES ARRIVE?
+--------------------------------------------------------------------------------
+The binding constraint is still GAP_MS: the previous message must be gap-closed
+before the next one starts, or the two are concatenated.
+
+    minimum spacing  =  message duration + GAP_MS
+                     ~=  32 ms           + 60 ms   =  ~92 ms
+
+At the required 500 ms cadence the gap fires at ~92 ms and the next message
+arrives at 500 ms, leaving a ~5x margin. The link therefore meets "at least
+every 500 ms" with room to spare, and would still frame correctly down to
+roughly 100 ms spacing if it is ever driven harder.
+
+
+4. THE TRAP EARLY ECHO CREATES, AND HOW V3 HANDLES IT
+--------------------------------------------------------------------------------
+Because the PYNQ now replies at comma 2, the reply can land BEFORE the Arduino
+has finished transmitting. V2 measured the round trip from the end of its own
+transmission:
+
+        delayUs = recvUs - sendUs;        // sendUs taken after flush()
+
+With early echo recvUs can be LESS than sendUs, and on unsigned long that
+underflows to ~4.29 billion instead of going negative. V3 keeps two separate
+timestamps so each consumer gets the span it actually wants:
+
+    txStartUs   taken BEFORE print()  -> anchors the round trip.
+                Always precedes the reply, so it can never underflow.
+    txEndUs     taken AFTER flush()   -> anchors the quiet hold, so the line
+                silence accounting is exactly what V2 did.
+
+Consequence to expect: delay_us now INCLUDES the ~32 ms it takes to clock the
+outgoing message out at 9600. It is a true end-to-end figure. The PYNQ's LCD
+figure (~0.3 ms) and the Arduino's figure (~32 ms) measure different spans and
+are both correct - same situation as V2, different numbers.
+
+
+5. EVERYTHING ELSE THAT CHANGED
+--------------------------------------------------------------------------------
+PYNQ
+  - keep_two() and the canon[160] scratch buffer are gone. V2 copied the
+    message truncated at comma 2 into canon[], then rescanned canon[] for
+    comma 1. get_payload() now takes the field between comma 1 and comma 2 in
+    a single pass straight off the receive buffer.
+  - draw_payload() / draw_bits() / draw_delay() were the same three statements
+    with a different string. They are now one draw_field(y, text); callers
+    format their own line. The baseline-anchored clear band (y-17 .. y+1) is
+    unchanged, so the old "dashes" failure cannot come back.
+  - Page 2 repainted the entire 240x240 screen (~115 KB over SPI) every 400 ms
+    just to animate three dots. It now clears and redraws a 24x18 px band.
+    The dots themselves - count, position, colour, 400 ms cadence - are
+    untouched.
+  - The Delay line is held in microseconds and printed as X.XXX ms, because
+    the turnaround is now sub-millisecond and whole ms read "0". The change
+    detection compares the microsecond value, so the line stays in step with
+    what it displays.
+  - line[] in communication_screen() is 80 bytes, not 48. This is a BUILD
+    requirement, not a style choice: the toolchain uses -Werror and
+    -Wformat-truncation bounds snprintf by the ARRAY SIZE of the argument, so
+    "Payload: %s" with a char pl[64] is treated as up to 73 characters even
+    though it is always 17 in practice. V2 escaped this only because pl was a
+    const char * parameter whose length the compiler could not see.
+
+Arduino
+  - blinkL()'s delay(120) became blinkLStart() + serviceL(), driven by millis()
+    with a rollover-safe signed comparison. The LED is still lit for exactly
+    L_BLINK_MS. serviceL() is called from the receive loop and from the hold,
+    so the blink keeps correct time without stalling the link.
+  - receiveMessage() takes a wantLen and returns as soon as PAYLOAD_LEN bytes
+    are in, skipping the RX_GAP_MS wait on a healthy reply. The gap path still
+    closes anything short or garbled.
+  - RX_TIMEOUT_MS 1000 -> 200. Still a ~5x margin on a reply that now arrives
+    in well under 40 ms, and a dead cycle costs 200 ms instead of a second.
+    Side effect: spent stays below CYCLE_MS even on a timeout, so the
+    TX_GAP_MS else-branch is no longer reached in normal operation. It is kept
+    as a safety net, still at GAP_MS + 40 = 100 ms.
+  - The delay log no longer rewrites head+count on every cycle. They are synced
+    every LOG_SYNC_EVERY = 16 records, and on dump, clear and sequence wrap.
+    Same records, same CSV; about 16x less wear on the two hottest flash cells,
+    which is what set the old ~14 h continuous-running figure.
+  - One buffered snprintf + Serial.println() replaces eight Serial.print()
+    calls, so a slow USB host cannot stall the cycle part-way through a line.
+  - buildMessages() builds the line in one snprintf; the separate ts[16] buffer
+    and its snprintf are gone, and the expected reply is copied rather than
+    re-formatted.
+  - The quiet hold is now holdQuiet(), which services the L LED and the USB
+    console while the line is idle. Console work therefore happens in time that
+    was being wasted anyway, instead of in the part of the cycle that costs a
+    reply.
+
+
+6. WHAT TO CHECK ON HARDWARE
+--------------------------------------------------------------------------------
+  1. LCD "Delay:" should read something like "0.312 ms" - i.e. 0.XXX, under a
+     millisecond. If it reads ~60 ms, early echo is not firing: check that the
+     peer really sends at least 2 commas. (CONFIRMED on hardware.)
+  2. delay_us over USB should be ~32000, not ~70000 and never ~4.29e9.
+     A number near 4294967295 means the underflow guard was lost.
+  3. The matrix should fill solidly, one LED per message, as before. A cluster
+     of dark LEDs means messages are being concatenated - check GAP_MS and the
+     inter-message silence first.
+  4. The L LED should blink visibly on every match, and the blink must not make
+     the cycle longer. Time a full 96-message sweep: expect ~51 s, the same as
+     V2, because CYCLE_MS is unchanged.
+  5. Page 2: the three dots must still cycle 1-2-3 with no smearing and no
+     leftover pixels above the dots. Smearing means the clear band is wrong.
+  6. Press 'd' mid-run. The dump should not cost a matrix LED, because the
+     console is now serviced during the idle hold.
+
+
+7. WHAT WAS DELIBERATELY NOT DONE
+--------------------------------------------------------------------------------
+  - CYCLE_MS was NOT lowered. Cutting it to ~150 ms would shorten a full sweep
+    from ~51 s to ~14 s, but pacing is observable behaviour, so it stays a
+    conscious decision rather than a side effect of the latency work.
+  - GAP_MS was NOT lowered. It is the message-boundary authority and the only
+    thing protecting against two messages merging; the practical floor is
+    ~20-30 ms of Linux scheduler jitter and 5 ms is known to fail.
+  - No delimiter byte was introduced. Early echo makes one unnecessary.
+
+================================================================================
+END OF V3 OPTIMIZATION NOTES
+================================================================================
