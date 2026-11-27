@@ -1,0 +1,788 @@
+/*================================================================================
+HANDOFF - MESSAGE SUBMODULE
+Group 4 Communication Challenge
+Course 5EWC0 - Programming and Engineering Challenge
+================================================================================
+
+0. SCOPE
+--------------------------------------------------------------------------------
+
+This document explains the current implementation of the Message Submodule.
+
+The Message Submodule receives a JSON message from the Mainframe, extracts the
+required values, displays the received information on the LCD, and sends the
+processed data to the Tracking Submodule.
+
+The current data flow is:
+
+Mainframe
+   |
+   | JSON
+   v
+Message Submodule
+   |
+   | timestamp,payload,X,Y
+   v
+Tracking Submodule
+
+
+1. MAIN TASK
+--------------------------------------------------------------------------------
+
+The Message Submodule has the following main tasks:
+
+1. Receive the JSON message from the Mainframe.
+2. Detect when the complete JSON message has been received.
+3. Extract the ID, timestamp, payload, X-coordinate and Y-coordinate.
+4. Display the received information on the LCD.
+5. Create one packet containing:
+
+       timestamp,payload,X,Y
+
+6. Send this packet to the Tracking Submodule through UART.
+
+
+2. HARDWARE SETUP
+--------------------------------------------------------------------------------
+
+The Message Submodule runs on a PYNQ-Z2 board.
+
+The main hardware used by the submodule is:
+
+- PYNQ-Z2
+- LCD
+- UART connection from the Mainframe
+- UART connection to the Tracking Submodule
+
+
+3. UART CONNECTIONS
+--------------------------------------------------------------------------------
+
+3.1 Input from Mainframe
+
+The Mainframe sends the JSON message to the Message Submodule.
+
+The Message Submodule receives this data on:
+
+    AR4 -> UART0 RX
+
+The switchbox configuration is:
+
+    switchbox_set_pin(IO_AR4, SWB_UART0_RX);
+
+
+Physical connection:
+
+    Mainframe TX  -------->  Message AR4
+
+
+3.2 Output to Tracking
+
+The processed data is sent to the Tracking Submodule using:
+
+    AR3 -> UART1 TX
+
+The switchbox configuration is:
+
+    switchbox_set_pin(IO_AR3, SWB_UART1_TX);
+
+
+Physical connection:
+
+    Message AR3  -------->  Tracking RX
+
+
+A common ground is also required between the connected boards:
+
+    GND  <------->  GND
+
+
+4. INITIALIZATION ORDER
+--------------------------------------------------------------------------------
+
+The current code initializes the LCD before configuring the UART switchbox.
+
+The order is:
+
+1. pynq_init()
+2. display_init()
+3. Font initialization
+4. switchbox configuration
+5. uart_init()
+6. uart_reset_fifos()
+
+The important part is:
+
+    pynq_init();
+
+    display_t display;
+    display_init(&display);
+
+    FontxFile font[2];
+    InitFontx(font, "../../fonts/ILGH16XB.FNT", "");
+    displaySetFontDirection(&display, TEXT_DIRECTION0);
+
+    switchbox_set_pin(IO_AR4, SWB_UART0_RX);
+    switchbox_set_pin(IO_AR3, SWB_UART1_TX);
+
+    uart_init(UART0);
+    uart_init(UART1);
+
+    uart_reset_fifos(UART0);
+    uart_reset_fifos(UART1);
+
+
+UART0 is used for receiving data from the Mainframe.
+
+UART1 is used for sending data to Tracking.
+
+
+5. INPUT FROM MAINFRAME
+--------------------------------------------------------------------------------
+
+The Mainframe sends a JSON message.
+
+The JSON contains:
+
+- ID
+- timestamp
+- payload
+- X-coordinate
+- Y-coordinate
+
+
+Example:
+
+{
+  "ping":
+  {
+    "id":"1748765334567",
+    "timestamp_ms":1748765334567,
+    "payload":"ABCDEFAB"
+  },
+  "coordinates":
+  {
+    "X":109.82,
+    "Y":15.66
+  }
+}
+
+
+The JSON is received one character at a time using:
+
+    char c = uart_recv(UART0);
+
+
+The received characters are stored inside:
+
+    char input[600];
+
+
+6. DETECTING THE COMPLETE JSON MESSAGE
+--------------------------------------------------------------------------------
+
+The JSON message does not need to have a fixed length.
+
+The program uses the opening and closing curly brackets to detect when the
+complete JSON has been received.
+
+The following variables are used:
+
+    int brackets = 0;
+    int start = 0;
+    int complete = 0;
+
+
+The program first waits for the first:
+
+    {
+
+
+Before this character is received, other incoming characters are ignored.
+
+When the first opening bracket is found:
+
+    start = 1;
+
+
+Every opening bracket increases the counter:
+
+    if (c == '{') brackets++;
+
+
+Every closing bracket decreases the counter:
+
+    if (c == '}') brackets--;
+
+
+When the JSON has started and the counter becomes zero:
+
+    if (start && brackets == 0)
+
+
+the complete JSON message has been received.
+
+The program then adds:
+
+    '\0'
+
+to the end of the input array so that the received message becomes a valid
+C string.
+
+
+7. JSON PARSING
+--------------------------------------------------------------------------------
+
+The program uses sscanf() to extract the values from the received JSON.
+
+The variables are:
+
+    char id[32];
+    char payload[256];
+    long long timestamp;
+    float x;
+    float y;
+
+
+The parsing is done using:
+
+    int parsed = sscanf(
+        input,
+        " { \"ping\" : { \"id\" : \"%31[^\"]\" , "
+        "\"timestamp_ms\" : %lld , "
+        "\"payload\" : \"%255[^\"]\" } , "
+        "\"coordinates\" : { \"X\" : %f , \"Y\" : %f } } ",
+        id, &timestamp, payload, &x, &y
+    );
+
+
+The function should successfully extract five values:
+
+1. ID
+2. timestamp
+3. payload
+4. X
+5. Y
+
+
+Therefore the program checks:
+
+    if (parsed != 5) continue;
+
+
+If all five values cannot be extracted, the received JSON is skipped.
+
+
+8. DATA PREPARATION
+--------------------------------------------------------------------------------
+
+After the JSON has been parsed, the Message Submodule creates one packet for
+Tracking.
+
+The packet format is:
+
+    timestamp,payload,X,Y
+
+
+The packet is created using:
+
+    char data_text[400];
+
+    snprintf(
+        data_text,
+        sizeof(data_text),
+        "%lld,%s,%.2f,%.2f",
+        timestamp,
+        payload,
+        x,
+        y
+    );
+
+
+Example:
+
+    1748765334567,ABCDEFAB,109.82,15.66
+
+
+The ID is extracted from the JSON but is currently not included in the packet
+sent to Tracking.
+
+
+9. DATA TRANSMISSION TO TRACKING
+--------------------------------------------------------------------------------
+
+The packet is transmitted through UART1.
+
+The code sends each character of data_text one byte at a time:
+
+    for (int j = 0; data_text[j] != '\0'; j++)
+        uart_send(UART1, (uint8_t)data_text[j]);
+
+
+The software sends the actual data bytes.
+
+The program does NOT manually create characters '0' and '1' for the UART
+start and stop bits.
+
+
+10. UART FRAME STRUCTURE
+--------------------------------------------------------------------------------
+
+The UART hardware creates the UART frame for every byte.
+
+For one byte, the physical UART line uses:
+
+    Idle
+      |
+      v
+    Start bit = 0
+      |
+      v
+    8 data bits
+      |
+      v
+    Stop bit = 1
+
+
+For multiple bytes, the structure is:
+
+    Idle
+      |
+      v
+    Start -> 8 data bits -> Stop
+      |
+      v
+    Start -> 8 data bits -> Stop
+      |
+      v
+    Start -> 8 data bits -> Stop
+      |
+      v
+    Idle
+
+
+In short:
+
+    Idle | Start | 8 data bits | Stop | Start | 8 data bits | Stop | Idle
+
+       1      0        d0..d7       1      0        d0..d7       1      1
+
+
+The stop bit is 1.
+
+The start bit is 0.
+
+The idle UART line is also HIGH / 1.
+
+There is no need to manually insert an idle bit between every byte.
+
+After one stop bit, the next start bit can begin immediately.
+
+
+11. LCD OUTPUT
+--------------------------------------------------------------------------------
+
+The Message Submodule displays four values:
+
+- Message
+- Timestamp
+- X-coordinate
+- Y-coordinate
+
+
+The display strings are created using:
+
+    snprintf(line1, sizeof(line1), "Message: %.18s", payload);
+    snprintf(line2, sizeof(line2), "Timestamp: %lld", timestamp);
+    snprintf(line3, sizeof(line3), "X: %.2f", x);
+    snprintf(line4, sizeof(line4), "Y: %.2f", y);
+
+
+The LCD is cleared before displaying the new data:
+
+    displayFillScreen(&display, RGB_BLACK);
+
+
+The four lines are then shown using displayDrawString().
+
+
+Example:
+
+    Message: ABCDEFAB
+    Timestamp: 1748765334567
+    X: 109.82
+    Y: 15.66
+
+
+12. BUFFER SIZES
+--------------------------------------------------------------------------------
+
+The current buffer sizes are:
+
+    char input[600];
+
+Stores the complete JSON received from the Mainframe.
+
+
+    char id[32];
+
+Stores the ID.
+
+
+    char payload[256];
+
+Stores the payload.
+
+
+    char data_text[400];
+
+Stores the packet:
+
+    timestamp,payload,X,Y
+
+
+LCD buffers:
+
+    char line1[80];
+    char line2[50];
+    char line3[40];
+    char line4[40];
+
+
+The receive loop uses:
+
+    while (i < 599)
+
+
+This keeps the last position of input[] available for:
+
+    '\0'
+
+
+13. COMPLETE PROGRAM FLOW
+--------------------------------------------------------------------------------
+
+The complete operation of the Message Submodule is:
+
+1. Initialize the PYNQ.
+
+2. Initialize the LCD.
+
+3. Configure AR4 as UART0 RX.
+
+4. Configure AR3 as UART1 TX.
+
+5. Initialize UART0 and UART1.
+
+6. Wait for data from the Mainframe.
+
+7. Ignore incoming characters until the first '{' is received.
+
+8. Store the JSON character by character.
+
+9. Count opening and closing curly brackets.
+
+10. Detect when the complete JSON has been received.
+
+11. Add '\0' to the end of the received JSON string.
+
+12. Parse the JSON using sscanf().
+
+13. Check that all five values were extracted.
+
+14. Create:
+
+        timestamp,payload,X,Y
+
+15. Send this packet through UART1 to Tracking.
+
+16. Display message, timestamp, X and Y on the LCD.
+
+17. Return to the beginning of the loop and wait for the next JSON message.
+
+
+14. INTERFACE WITH TRACKING
+--------------------------------------------------------------------------------
+
+The Message Submodule sends:
+
+    timestamp,payload,X,Y
+
+
+Example:
+
+    1748765334567,ABCDEFAB,109.82,15.66
+
+
+Tracking should receive the packet through a UART RX input.
+
+For example:
+
+    Message AR3 TX  -------->  Tracking RX
+
+
+Tracking can then parse the packet using a format such as:
+
+    %lld,%255[^,],%f,%f
+
+
+The four values are:
+
+    timestamp
+    payload
+    X
+    Y
+
+
+Tracking can use X and Y for the mirror-control algorithm.
+
+
+15. INTERFACE WITH LASER
+--------------------------------------------------------------------------------
+
+The current system architecture is:
+
+    Mainframe
+        |
+        v
+    Message
+        |
+        v
+    Tracking
+        |
+        v
+    Laser
+
+
+The Message Submodule does not directly communicate with the Laser Submodule.
+
+Tracking is responsible for receiving the data from Message and passing the
+required information to Laser.
+
+
+16. CURRENT DESIGN CHOICES USED IN THE CODE
+--------------------------------------------------------------------------------
+
+16.1 JSON parsing
+
+Selected method:
+
+    sscanf()
+
+
+This method extracts all required values directly from the known JSON format.
+
+
+16.2 Data sent to Tracking
+
+The timestamp, payload, X and Y are combined into one packet:
+
+    timestamp,payload,X,Y
+
+
+This allows the complete information to be sent together.
+
+
+16.3 LCD information
+
+The LCD displays:
+
+    message
+    timestamp
+    X
+    Y
+
+
+This provides enough information for checking and debugging the received data.
+
+
+16.4 Hardware display choice
+
+Only the required LCD is used.
+
+No additional LED status logic is currently used by the Message Submodule.
+
+
+17. CURRENT LIMITATIONS
+--------------------------------------------------------------------------------
+
+1. The sscanf() pattern expects the JSON structure and field order to match the
+   expected format.
+
+2. The bracket-counting method assumes that curly brackets are not used as
+   normal characters inside the payload.
+
+3. The ID is parsed but is currently not sent to Tracking.
+
+4. The Message Submodule currently sends data to Tracking but does not receive
+   a verification packet back from Tracking.
+
+5. The Message Submodule does not calculate mirror positions. This belongs to
+   the Tracking Submodule.
+
+6. The current communication between Message and Tracking uses the UART
+   configuration provided by the PYNQ hardware.
+
+
+18. POSSIBLE FUTURE VERIFICATION
+--------------------------------------------------------------------------------
+
+A possible future improvement is to add a return connection from Tracking to
+Message.
+
+The communication could then be:
+
+    Mainframe TX
+        |
+        v
+    Message RX
+
+    Message TX  -------->  Tracking RX
+
+    Message RX  <--------  Tracking TX
+
+
+Tracking could return the received packet to Message.
+
+Message could then compare:
+
+    sent packet
+
+with:
+
+    returned packet
+
+
+For example:
+
+    if (strcmp(sent_data, returned_data) == 0)
+    {
+        //Data received correctly
+    }
+
+
+This feature is not part of the current implementation.
+
+
+19. IMPORTANT NOTES
+--------------------------------------------------------------------------------
+
+1. Mainframe TX must connect to Message AR4.
+
+2. Message AR3 must connect to the RX input of Tracking.
+
+3. The boards must share a common ground.
+
+4. The packet sent to Tracking is:
+
+       timestamp,payload,X,Y
+
+5. Keep the commas in the packet because they separate the fields.
+
+6. The packet is sent as normal UART data.
+
+7. Do not manually add start and stop bits as ASCII characters '0' and '1'
+   when using uart_send().
+
+8. The UART hardware provides:
+
+       Idle -> Start(0) -> 8 data bits -> Stop(1)
+
+9. The Message Submodule uses UART0 for receiving and UART1 for transmitting.
+
+
+20. QUICK DEBUGGING CHECKLIST
+--------------------------------------------------------------------------------
+
+If no JSON is received:
+
+- Check Mainframe TX -> Message AR4.
+- Check common GND.
+- Check UART0 initialization.
+- Check the AR4 switchbox setting.
+
+
+If JSON is received but no values are extracted:
+
+- Check the value of parsed.
+- parsed should be 5.
+- Check whether the JSON structure matches the sscanf() pattern.
+
+
+If Tracking receives nothing:
+
+- Check Message AR3 -> Tracking RX.
+- Check common GND.
+- Check UART1 initialization.
+- Check the Tracking UART RX configuration.
+
+
+If Tracking receives incorrect data:
+
+- Print data_text before transmission.
+- It should look like:
+
+      timestamp,payload,X,Y
+
+
+If the LCD is incorrect:
+
+- Check the four snprintf() calls.
+- Check the font initialization.
+- Check the display coordinates.
+
+
+21. CURRENT INTERFACE SUMMARY
+--------------------------------------------------------------------------------
+
+INPUT
+
+Source:
+    Mainframe
+
+Physical pin:
+    AR4
+
+UART:
+    UART0 RX
+
+Format:
+    JSON
+
+
+OUTPUT
+
+Destination:
+    Tracking Submodule
+
+Physical pin:
+    AR3
+
+UART:
+    UART1 TX
+
+Format:
+    timestamp,payload,X,Y
+
+
+Example:
+
+    1748765334567,ABCDEFAB,109.82,15.66
+
+
+UART PHYSICAL FRAME
+
+    Idle -> Start(0) -> 8 data bits -> Stop(1)
+
+
+LCD
+
+    Message
+    Timestamp
+    X
+    Y
+
+
+================================================================================
+END OF MESSAGE SUBMODULE HANDOFF
+================================================================================*/
