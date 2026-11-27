@@ -1,158 +1,103 @@
-#include <stdio.h>  //This library provides functions like printf(), sscanf(), and snprintf().
-#include <libpynq.h>  //This library provides functions for UART, switchbox, and display.
-#include <stdint.h>  //This library provides fixed-size integer types such as uint8_t.
-#include <string.h>  //This library provides functions for working with strings.
+#include <stdio.h>      //Provides printf(), sscanf(), and snprintf().
+#include <libpynq.h>    //Provides UART, switchbox, and display functions.
+#include <stdint.h>     //Provides fixed-size integer types such as uint8_t.
+#include <string.h>     //Provides string functions.
 
 int main(void)
 {
-    pynq_init();  //Initializes the PYNQ hardware and the libpynq library.
+    pynq_init();  //Initializes the PYNQ hardware and libpynq.
 
-    switchbox_set_pin(IO_AR0, SWB_UART0_RX);  //Connects physical pin AR0 to the RX input of UART0. UART0 is used to receive the JSON message from the Mainframe.
-    switchbox_set_pin(IO_AR3, SWB_UART1_TX);  //Connects physical pin AR3 to the TX output of UART1. UART1 is used to send the processed packet to the Tracking Submodule.
+    display_t display;  //Creates the LCD display structure.
+    display_init(&display);  //Initializes the LCD first because it also uses the switchbox.
 
-    uart_init(UART0);  //Initializes UART0 for receiving data from the Mainframe.
-    uart_init(UART1);  //Initializes UART1 for transmitting data to Tracking.
+    FontxFile font[2];  //Creates space for the LCD font.
+    InitFontx(font, "../../fonts/ILGH16XB.FNT", "");  //Loads the font file.
+    displaySetFontDirection(&display, TEXT_DIRECTION0);  //Sets normal horizontal text direction.
 
-    uart_reset_fifos(UART0);  //Clears the UART0 FIFO buffers. This prevents old or unwanted bytes from being interpreted as new input.
-    uart_reset_fifos(UART1);  //Clears the UART1 FIFO buffers before transmission starts.
+    switchbox_set_pin(IO_AR4, SWB_UART0_RX);  //AR4 receives the JSON message from the Mainframe through UART0.
+    switchbox_set_pin(IO_AR3, SWB_UART1_TX);  //AR3 sends the processed data to the Tracking Submodule through UART1.
 
-    display_t display;  //Creates a display structure that is used to control the LCD.
-    display_init(&display);  //Initializes the LCD and passes the address of the display structure to the function.
+    uart_init(UART0);  //Initializes UART0 for receiving from the Mainframe.
+    uart_init(UART1);  //Initializes UART1 for sending to Tracking.
 
-    FontxFile font[2];  //Creates space for the font information used by the LCD.
-    InitFontx(font, "../../fonts/ILGH16XB.FNT", "");  //Loads the selected font file that will be used to display text.
-    displaySetFontDirection(&display, TEXT_DIRECTION0);  //Sets the text direction to the normal horizontal direction.
+    uart_reset_fifos(UART0);  //Clears old data from UART0.
+    uart_reset_fifos(UART1);  //Clears old data from UART1.
 
-    char input[600];
-    char id[32];
-    char payload[256];
-    long long timestamp;
-    float x;
-    float y;
-    //Declaration of variables that are in the JSON code plus a string called input.
+    char input[600];  //Stores the complete received JSON.
+    char id[32];  //Stores the ID.
+    char payload[256];  //Stores the payload.
+    long long timestamp;  //Stores the timestamp.
+    float x;  //Stores the X-coordinate.
+    float y;  //Stores the Y-coordinate.
 
-    printf("Waiting for the mainframe...\n");  //Prints a status message once when the program starts.
+    printf("Waiting for the mainframe...\n");  //Shows that the program is waiting for data.
 
     while (1)
     {
-        int i = 0;
-        int brackets = 0;  //Variable brackets is a counter that counts the '{' and '}' characters to detect when the complete JSON message has been received.
-        int start = 0;
-        int complete = 0;  //Becomes 1 only when a complete JSON message has been received.
+        int i = 0;  //Position inside the input array.
+        int brackets = 0;  //Counts opening and closing curly brackets.
+        int start = 0;  //Becomes 1 after the first '{' is received.
+        int complete = 0;  //Becomes 1 when the complete JSON is received.
 
         while (i < 599)
         {
-            char c = uart_recv(UART0);  //Receives one character from the Mainframe through UART0 and stores it in c.
+            char c = uart_recv(UART0);  //Receives one character from the Mainframe.
 
             if (start == 0)
             {
-                if (c != '{')
-                    continue;
-                //Ignores incoming characters until the first '{' marks the beginning of the JSON code.
-
-                start = 1;  //The beginning of the JSON code has now been found.
+                if (c != '{') continue;  //Ignores characters until the JSON starts.
+                start = 1;  //Marks that the JSON has started.
             }
 
-            input[i++] = c;  //Stores the received character in input[i] and then increases i to point to the next free position.
+            input[i++] = c;  //Stores the received character and moves to the next position.
 
-            if (c == '{')
-                brackets++;  //Increases the counter every time an opening curly bracket is received.
+            if (c == '{') brackets++;  //Increases the bracket counter.
+            if (c == '}') brackets--;  //Decreases the bracket counter.
 
-            if (c == '}')
-                brackets--;  //Decreases the counter every time a closing curly bracket is received.
-
-            if (start && brackets == 0)  //Checks that the JSON has started and that the full message has been received.
+            if (start && brackets == 0)
             {
-                input[i] = '\0';  //Adds '\0' after the last received character so input becomes a complete C string.
-                complete = 1;  //Remembers that a complete JSON message has been received.
+                input[i] = '\0';  //Marks the end of the JSON string.
+                complete = 1;  //Marks that the complete JSON has been received.
                 break;
             }
         }
 
-        if (!complete)  //Checks if the input buffer became full before the complete JSON message was received.
-            continue;  //Skips the incomplete JSON message and waits for the next one.
+        if (!complete) continue;  //Skips the message if the complete JSON was not received.
 
-        int parsed = sscanf(
-            input,
-            " { \"ping\" : { \"id\" : \"%31[^\"]\" , \"timestamp_ms\" : %lld , \"payload\" : \"%255[^\"]\" } , \"coordinates\" : { \"X\" : %f , \"Y\" : %f } } ",
-            id, &timestamp, payload, &x, &y
-        );
-        //The function sscanf reads the received JSON string and stores the extracted values in the corresponding variables: id, timestamp, payload, x, and y.
+        int parsed = sscanf(input, " { \"ping\" : { \"id\" : \"%31[^\"]\" , \"timestamp_ms\" : %lld , \"payload\" : \"%255[^\"]\" } , \"coordinates\" : { \"X\" : %f , \"Y\" : %f } } ", id, &timestamp, payload, &x, &y);  //Extracts ID, timestamp, payload, X, and Y.
 
-        if (parsed != 5)
-            continue;
-        //If all five values cannot be extracted from the received JSON, the entire JSON message is skipped.
+        if (parsed != 5) continue;  //Skips the JSON if all five values were not extracted correctly.
 
-        printf("Message: %s | X: %.2f | Y: %.2f\n", payload, x, y);  //Prints the received message and coordinates in the terminal for checking.
+        printf("Message: %s | Timestamp: %lld | X: %.2f | Y: %.2f\n", payload, timestamp, x, y);  //Prints the received values for checking.
 
-        char data_text[400];
+        char data_text[400];  //Stores the packet that will be sent to Tracking.
 
-        snprintf(
-            data_text,
-            sizeof(data_text),
-            "%lld,%s,%.2f,%.2f",
-            timestamp,
-            payload,
-            x,
-            y
-        );
-        //Combines timestamp, payload, X, and Y into one text string before converting the data into framed bits.
-
-        char binary[4200];
-        int position = 0;
-
-        binary[position++] = '1';
-        //Adds the idle state before the first transmitted byte. The UART idle state is 1.
+        snprintf(data_text, sizeof(data_text), "%lld,%s,%.2f,%.2f", timestamp, payload, x, y);  //Creates timestamp,payload,X,Y.
 
         for (int j = 0; data_text[j] != '\0'; j++)
         {
-            unsigned char c = data_text[j];
-            //Takes one character at a time from the complete data.
-
-            binary[position++] = '0';
-            //Adds the start bit 0 before the eight data bits of the current character.
-
-            for (int bit = 0; bit < 8; bit++)
-            {
-                if ((c >> bit) & 1)
-                    binary[position++] = '1';
-                else
-                    binary[position++] = '0';
-            }
-            //Adds all 8 data bits of the character from bit 0 to bit 7 (LSB first).
-
-            binary[position++] = '1';
-            //Adds the stop bit 1 after the eight data bits.
+            uart_send(UART1, (uint8_t)data_text[j]);  //Sends one byte at a time to Tracking.
         }
 
-        binary[position++] = '1';
-        //Adds the idle state after the final stop bit.
+        //UART sends each byte on the physical line as:
+        //Idle -> Start bit (0) -> 8 data bits -> Stop bit (1).
 
-        binary[position] = '\0';
-        //Adds '\0' after all binary characters to mark the end of the binary string.
+        char line1[80];  //Stores the message line for the LCD.
+        char line2[50];  //Stores the timestamp line for the LCD.
+        char line3[40];  //Stores the X-coordinate line for the LCD.
+        char line4[40];  //Stores the Y-coordinate line for the LCD.
 
-        for (int j = 0; binary[j] != '\0'; j++)
-        {
-            uart_send(UART1, binary[j]);
-            //Sends the complete framed bit sequence to Tracking through UART1 one character at a time.
-        }
+        snprintf(line1, sizeof(line1), "Message: %.18s", payload);  //Creates the message line.
+        snprintf(line2, sizeof(line2), "Timestamp: %lld", timestamp);  //Creates the timestamp line.
+        snprintf(line3, sizeof(line3), "X: %.2f", x);  //Creates the X-coordinate line.
+        snprintf(line4, sizeof(line4), "Y: %.2f", y);  //Creates the Y-coordinate line.
 
-        char line1[80];
-        char line2[50];
-        char line3[40];
-        char line4[40];
+        displayFillScreen(&display, RGB_BLACK);  //Clears the previous LCD contents.
 
-        snprintf(line1, sizeof(line1), "Message: %.18s", payload);  //Creates the message line for the LCD, stores it in line1, and limits writing to the size of line1.
-        snprintf(line2, sizeof(line2), "Timestamp: %lld", timestamp);  //Creates the timestamp line for the LCD and stores it in line2.
-        snprintf(line3, sizeof(line3), "X: %.2f", x);  //Creates the X-coordinate line for the LCD and stores it in line3.
-        snprintf(line4, sizeof(line4), "Y: %.2f", y);  //Creates the Y-coordinate line for the LCD and stores it in line4.
-
-        displayFillScreen(&display, RGB_BLACK);  //Clears the previous LCD contents before displaying the new data.
-
-        displayDrawString(&display, font, 5, 30, (uint8_t *)line1, RGB_WHITE);  //Displays line1 on the LCD at position (5,30); uint8_t* passes the text address in the type expected by the display function.
-        displayDrawString(&display, font, 5, 65, (uint8_t *)line2, RGB_WHITE);  //Displays line2 on the LCD at position (5,65); uint8_t* passes the text address in the type expected by the display function.
-        displayDrawString(&display, font, 5, 100, (uint8_t *)line3, RGB_WHITE);  //Displays line3 on the LCD at position (5,100); uint8_t* passes the text address in the type expected by the display function.
-        displayDrawString(&display, font, 5, 135, (uint8_t *)line4, RGB_WHITE);  //Displays line4 on the LCD at position (5,135); uint8_t* passes the text address in the type expected by the display function.
+        displayDrawString(&display, font, 5, 30, (uint8_t *)line1, RGB_WHITE);  //Displays the message.
+        displayDrawString(&display, font, 5, 65, (uint8_t *)line2, RGB_WHITE);  //Displays the timestamp.
+        displayDrawString(&display, font, 5, 100, (uint8_t *)line3, RGB_WHITE);  //Displays X.
+        displayDrawString(&display, font, 5, 135, (uint8_t *)line4, RGB_WHITE);  //Displays Y.
     }
 
     return 0;
