@@ -17,7 +17,7 @@ int main(void)
     pynq_init();    //Initializes the PYNQ hardware and prepares the libpynq library for use.
 
     switchbox_set_pin(IO_AR0, SWB_UART0_RX);    //Connects physical pin AR0 to UART0 RX so data can be received from the Mainframe.
-   switchbox_set_pin(IO_AR4, SWB_UART1_TX);   //Connects physical pin AR2 to UART1 TX so data can be sent to the Tracking Submodule.
+   switchbox_set_pin(IO_AR4, SWB_UART1_TX);   //Connects physical pin AR4 to UART1 TX so data can be sent to the Tracking Submodule.
 
     uart_init(UART0);    //Initializes UART0, which is used for receiving the JSON message from the Mainframe.
     uart_init(UART1);    //Initializes UART1, which is used for sending the processed data to Tracking.
