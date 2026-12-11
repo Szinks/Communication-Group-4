@@ -1,0 +1,135 @@
+#define _DEFAULT_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <time.h>
+#include <libpynq.h>
+#include <adc.h>
+#include <display.h>
+#include <fontx.h>
+
+const int baudRate = 2400;
+const float bitUS = (1000000.0 / baudRate);
+const float treshold = 2.5;
+
+static long now_us(void)
+{
+    struct timespec t;                             // struct from time.h - full seconds and nanoseconds.
+    clock_gettime(CLOCK_MONOTONIC, &t);            // monotonic time from one starting point (precise)
+    return t.tv_sec * 1000000L + t.tv_nsec / 1000; // converts seconds to microseconds.
+}
+
+static void wait_until(long t) // function that idles until the certain time point t.
+{
+    while (now_us() < t)
+    {
+    };
+}
+int isHigh(void) // function that I(Jegors) used to clear up the code, as that line showed up like 5-10 times.
+{
+    return adc_read_channel(ADC0) > treshold;
+}
+int main(void)
+{ // pynq, uart and adc initialisation
+    pynq_init();
+    adc_init();
+    switchbox_set_pin(IO_AR0, SWB_UART0_TX);
+    uart_init(UART0);
+    // display initialisation
+    display_t display;
+    display_init(&display);
+    displayFillScreen(&display, RGB_BLACK);
+    displaySetFontDirection(&display, TEXT_DIRECTION0);
+    FontxFile fx16G[2];
+    InitFontx(fx16G, "../../fonts/ILGH16XB.FNT", "");
+    uint8_t font_w = 8, font_h = 16;
+    uint8_t glyph_buf[128];
+    GetFontx(fx16G, 'A', glyph_buf, &font_w, &font_h);
+    // starting screen
+    displayDrawString(&display, fx16G, 8, 12, (uint8_t *)"Waiting for RX...", RGB_CYAN);
+    // my max input is 32 bytes
+    char text[32];
+    char bits[32][9]; // 32 elements of 9 bits!
+
+    while (1)
+    {
+        printf("waiting\n"); // idle or got a signal
+        fflush(stdout);      // forces to print out right away
+
+        int n = 0;
+
+        // IDLE is HIGH: wait for the falling edge of the first start bit
+        while (isHigh())
+        {
+        }
+
+        long t0 = now_us(); // time when starting bit.
+
+        while (n < 32 - 1) // 32 bits minus the '\0'
+        {
+            // read 8 data bits, at the centre of each bit
+            int ascii = 0; // number of char we read is ascii.
+            for (int i = 0; i < 8; i++)
+            {
+                wait_until(t0 + (long)(bitUS * (1.5 + i))); // again, we wait from the falling edge of start bit till the middle of the first bit.
+                int b = isHigh();                           // check if the adc read is high or low
+                bits[n][i] = b ? '1' : '0';                 // if high then 1, if low then 0.
+                ascii |= b << i;                            // bitwise operation to move the b bit to the position i and bitwise operation or to merge it with the number.
+            }
+            bits[n][8] = '\0';       // end the array.
+            text[n++] = (char)ascii; // gets the ascii char and puts it on the position n and icrements it for the next bit
+
+            // Centre of stop bit (should be 1)
+            wait_until(t0 + (long)(bitUS * 9.5));
+
+            // The next start bit follows right after the stop bit.
+            // If the line stays high for ~1.5 more bit times, it is idle
+            // and the message is complete.
+            int got_next = 0;
+            long deadline = t0 + (long)(bitUS * 11.5);
+            while (now_us() < deadline)
+            {
+                if (!isHigh())
+                {
+                    t0 = now_us(); // falling edge of next start bit
+                    got_next = 1;
+                    break;
+                }
+            }
+            if (!got_next)
+            {
+                break; // idle, message complete
+            }
+        }
+        text[n] = '\0';
+
+        for (int i = 0; i < n; i++){
+            uart_send(UART0, (uint8_t)text[i]);}
+        // Print to terminal
+        printf("\n");
+        for (int i = 0; i < n; i++)
+            printf("%s ", bits[i]);
+        printf("\n");
+        for (int i = 0; i < n; i++)
+            putchar(text[i]);
+        printf("\n\n");
+        fflush(stdout);
+
+        // Draw on display, wrapped at 28 chars per line
+        displayFillScreen(&display, RGB_BLACK);
+        for (int off = 0, y = 20; off < n; off += 28, y += 20)
+        {
+            char line[29];
+            strncpy(line, text + off, 28);
+            line[28] = '\0';
+            displayDrawString(&display, fx16G, 10, y, (uint8_t *)line, RGB_YELLOW);
+        }
+    }
+
+    display_destroy(&display);
+    adc_destroy();
+    pynq_destroy();
+    uart_destroy(UART0);
+    return 0;
+}
